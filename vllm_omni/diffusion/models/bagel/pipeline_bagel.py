@@ -750,6 +750,11 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
             if self.device.type == "cuda":
                 torch.cuda.manual_seed(req.sampling_params.seed)
 
+        from vllm_omni import kvtax_probe
+
+        _kvtax_prep_span = kvtax_probe.CudaSpan()
+        _kvtax_prep_span.__enter__()
+
         generation_input = self.bagel.prepare_vae_latent(
             curr_kvlens=gen_context["kv_lens"],
             curr_rope=gen_context["ropes"],
@@ -805,6 +810,10 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
             if torch.is_tensor(v):
                 generation_input_cfg_img[k] = v.to(self.device)
 
+        _kvtax_prep_span.__exit__(None, None, None)
+        _kvtax_denoise_span = kvtax_probe.CudaSpan()
+        _kvtax_denoise_span.__enter__()
+
         with torch.autocast(
             device_type=self.device.type,
             enabled=self.device.type != "cpu",
@@ -829,7 +838,30 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
                 scheduler_kwargs=self.scheduler_kwargs,
             )
 
-        img = self._decode_image_from_latent(self.bagel, self.vae, latents[0], image_shape)
+        _kvtax_denoise_span.__exit__(None, None, None)
+
+        with kvtax_probe.CudaSpan() as _kvtax_vae_span:
+            img = self._decode_image_from_latent(self.bagel, self.vae, latents[0], image_shape)
+
+        if kvtax_probe.enabled():
+            kvtax_probe.emit(
+                "dit",
+                req=getattr(req, "request_id", None),
+                injected_kv=injected_kv is not None,
+                gen_ctx_len=int(gen_context["kv_lens"][0]),
+                cfg_text_ctx_len=int(cfg_text_context["kv_lens"][0]),
+                cfg_img_ctx_len=int(cfg_img_context["kv_lens"][0]),
+                cfg_text_scale=gen_params.cfg_text_scale,
+                cfg_img_scale=gen_params.cfg_img_scale,
+                num_steps=gen_params.num_timesteps,
+                image_shape=list(image_shape),
+                t_prepare_cfg_cuda_ms=_kvtax_prep_span.cuda_ms,
+                t_prepare_cfg_wall_ms=_kvtax_prep_span.wall_ms,
+                t_denoise_cuda_ms=_kvtax_denoise_span.cuda_ms,
+                t_denoise_wall_ms=_kvtax_denoise_span.wall_ms,
+                t_vae_decode_cuda_ms=_kvtax_vae_span.cuda_ms,
+                t_vae_decode_wall_ms=_kvtax_vae_span.wall_ms,
+            )
 
         # Build trajectory output when requested
         trajectory_latents_stacked: torch.Tensor | None = None

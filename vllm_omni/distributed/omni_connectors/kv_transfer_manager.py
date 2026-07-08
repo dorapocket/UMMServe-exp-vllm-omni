@@ -961,9 +961,29 @@ class OmniKVTransferManager:
 
                 # Extract KV cache from GPU blocks and keep it on-device when
                 # possible so raw-data connectors can use the fast path.
-                kv_data = self._extract_kv_cache(
-                    req_id, block_ids, seq_len, kv_caches, block_size, cache_dtype, custom_metadata
-                )
+                from vllm_omni import kvtax_probe
+
+                with kvtax_probe.CudaSpan() as _kvtax_span:
+                    kv_data = self._extract_kv_cache(
+                        req_id, block_ids, seq_len, kv_caches, block_size, cache_dtype, custom_metadata
+                    )
+                if kvtax_probe.enabled() and kv_data:
+                    _first_k = next(
+                        (t for t in kv_data.layer_blocks["key_cache"] if t is not None),
+                        None,
+                    )
+                    kvtax_probe.emit(
+                        "extract",
+                        req=req_id,
+                        seq_len=seq_len,
+                        num_blocks=len(block_ids),
+                        block_size=block_size,
+                        num_layers=len(kv_data.layer_blocks["key_cache"]),
+                        kv_tensor_shape=(list(_first_k.shape) if _first_k is not None else None),
+                        kv_dtype=(str(_first_k.dtype) if _first_k is not None else str(cache_dtype)),
+                        t_gather_cuda_ms=_kvtax_span.cuda_ms,
+                        t_gather_wall_ms=_kvtax_span.wall_ms,
+                    )
                 if kv_data:
                     # Resolve global request ID if available
                     transfer_req_id = request_id_resolver(req_id) if request_id_resolver else req_id
@@ -1067,7 +1087,11 @@ class OmniKVTransferManager:
         if not from_stage or not to_stage:
             raise ValueError("Transfer stages (omni_from_stage, omni_to_stage) not configured")
 
+        from vllm_omni import kvtax_probe
+
         kv_data.request_id = transfer_req_id
+        _kvtax_ser_span = kvtax_probe.CudaSpan()
+        _kvtax_ser_span.__enter__()
         serialization_start = time.perf_counter()
         topo = self._tp_topo
         send_keys = build_rank_aware_send_keys(
@@ -1097,6 +1121,7 @@ class OmniKVTransferManager:
             transfer_data = self._serialize_transfer_payload(kv_data)
             per_key_payloads = [(put_key, transfer_data) for put_key in send_keys]
 
+        _kvtax_ser_span.__exit__(None, None, None)
         serialization_ms = (time.perf_counter() - serialization_start) * 1000
         logger.info("KV cache serialized for %s in %.1f ms", transfer_req_id, serialization_ms)
 
@@ -1109,6 +1134,19 @@ class OmniKVTransferManager:
             all_succeeded = all_succeeded and success
 
         elapsed = time.perf_counter() - transfer_start
+        if kvtax_probe.enabled():
+            kvtax_probe.emit(
+                "send",
+                req=transfer_req_id,
+                bytes=total_size,
+                num_keys=len(send_keys),
+                seq_len=kv_data.metadata.get("seq_len"),
+                num_layers=kv_data.metadata.get("num_layers"),
+                t_serialize_dtoh_cuda_ms=_kvtax_ser_span.cuda_ms,
+                t_serialize_dtoh_wall_ms=_kvtax_ser_span.wall_ms,
+                t_put_wall_ms=elapsed * 1000.0,
+                ok=all_succeeded,
+            )
 
         if all_succeeded:
             mbps = (total_size / 1024 / 1024) / elapsed if elapsed > 0 else 0
@@ -1381,6 +1419,11 @@ class OmniKVTransferManager:
             len(recv_key_pairs),
         )
 
+        from vllm_omni import kvtax_probe
+
+        _kvtax_get_ms = 0.0
+        _kvtax_debytes_ms = 0.0
+
         try:
             while True:
                 link_start = time.perf_counter()
@@ -1401,6 +1444,7 @@ class OmniKVTransferManager:
                         )
                         return None, 0
 
+                    _kvtax_t0 = time.perf_counter()
                     result = self.connector.get(
                         from_stage=from_stage,
                         to_stage=to_stage,
@@ -1409,7 +1453,9 @@ class OmniKVTransferManager:
                     )
                     if not result:
                         continue
+                    _kvtax_get_ms += (time.perf_counter() - _kvtax_t0) * 1000.0
 
+                    _kvtax_t0 = time.perf_counter()
                     raw_data, size = result
 
                     if hasattr(raw_data, "tensor") and hasattr(raw_data, "release"):
@@ -1435,6 +1481,7 @@ class OmniKVTransferManager:
                     else:
                         data = raw_data
 
+                    _kvtax_debytes_ms += (time.perf_counter() - _kvtax_t0) * 1000.0
                     received_payloads[get_key] = (data, size)
                     pending_pairs.remove((get_key, from_rank))
 
@@ -1452,25 +1499,42 @@ class OmniKVTransferManager:
 
                     needs_clone = bool(deferred_memory)
                     try:
-                        if isinstance(data, dict) and "layer_blocks" in data:
-                            layer_blocks = data["layer_blocks"]
-                            cache_lists = [
-                                layer_blocks.get("key_cache", []),
-                                layer_blocks.get("value_cache", []),
-                            ]
-                            for cache_list in cache_lists:
-                                for i, tensor in enumerate(cache_list):
-                                    if not isinstance(tensor, torch.Tensor):
-                                        continue
-                                    if target_device is not None and tensor.device != target_device:
-                                        cache_list[i] = tensor.to(target_device).contiguous()
-                                    elif needs_clone:
-                                        cache_list[i] = tensor.clone()
+                        with kvtax_probe.CudaSpan() as _kvtax_htod_span:
+                            if isinstance(data, dict) and "layer_blocks" in data:
+                                layer_blocks = data["layer_blocks"]
+                                cache_lists = [
+                                    layer_blocks.get("key_cache", []),
+                                    layer_blocks.get("value_cache", []),
+                                ]
+                                for cache_list in cache_lists:
+                                    for i, tensor in enumerate(cache_list):
+                                        if not isinstance(tensor, torch.Tensor):
+                                            continue
+                                        if target_device is not None and tensor.device != target_device:
+                                            cache_list[i] = tensor.to(target_device).contiguous()
+                                        elif needs_clone:
+                                            cache_list[i] = tensor.clone()
                     except Exception as exc:
                         logger.exception("Failed to detach/move KV cache tensors for %s", request_id)
                         raise KVPrefetchConsumeError(
                             f"Post-get processing failed for {request_id} (payload already consumed)"
                         ) from exc
+
+                    if kvtax_probe.enabled():
+                        _kvtax_meta = data.get("metadata", {}) if isinstance(data, dict) else {}
+                        kvtax_probe.emit(
+                            "recv",
+                            req=request_id,
+                            bytes=total_size,
+                            num_keys=len(recv_key_pairs),
+                            seq_len=_kvtax_meta.get("seq_len"),
+                            num_layers=_kvtax_meta.get("num_layers"),
+                            wait_s=elapsed,
+                            t_get_wall_ms=_kvtax_get_ms,
+                            t_debytes_wall_ms=_kvtax_debytes_ms,
+                            t_htod_cuda_ms=_kvtax_htod_span.cuda_ms,
+                            t_htod_wall_ms=_kvtax_htod_span.wall_ms,
+                        )
 
                     logger.info(
                         "Successfully received KV cache for %s, %s bytes across %s key(s), wait=%.3fs, link=%.1fms",
