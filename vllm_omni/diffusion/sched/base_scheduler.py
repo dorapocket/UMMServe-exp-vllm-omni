@@ -91,6 +91,19 @@ class _BaseScheduler(SchedulerInterface):
         self._request_states[request_id] = state
         self._waiting.append(request_id)
         logger.debug("%s add_request: %s (waiting=%d)", self.__class__.__name__, request_id, len(self._waiting))
+
+        from vllm_omni import qstat_probe
+
+        if qstat_probe.enabled():
+            sp = getattr(request, "sampling_params", None)
+            qstat_probe.set_role("dit")
+            qstat_probe.emit(
+                "dit_add",
+                req=request_id,
+                steps=int(getattr(sp, "num_inference_steps", None) or 50),
+                num_waiting=len(self._waiting),
+                num_running=len(self._running),
+            )
         return request_id
 
     def schedule(self) -> DiffusionSchedulerOutput:
@@ -277,6 +290,16 @@ class _BaseScheduler(SchedulerInterface):
             request_id for request_id in sched_output.scheduled_request_ids if request_id in self._finished_req_ids
         }
         finished_req_ids |= self._finish_requests(statuses, errors)
+
+        from vllm_omni import qstat_probe
+
+        if qstat_probe.enabled() and finished_req_ids:
+            qstat_probe.emit(
+                "dit_finish",
+                req_ids=sorted(finished_req_ids),
+                num_waiting=len(self._waiting),
+                num_running=len(self._running),
+            )
         return finished_req_ids
 
     def _reset_scheduler_state(self) -> None:
