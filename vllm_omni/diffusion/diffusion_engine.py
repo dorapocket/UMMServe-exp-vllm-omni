@@ -407,6 +407,15 @@ class DiffusionEngine:
                     self._handle_finished_requests(sched_output.finished_req_ids, None)
                 continue
 
+            from vllm_omni import qstat_probe
+
+            if qstat_probe.enabled():
+                qstat_probe.set_role("dit")
+                qstat_probe.emit(
+                    "dit_exec_start",
+                    req_ids=list(sched_output.scheduled_request_ids),
+                    num_waiting=self.scheduler.num_waiting_requests(),
+                )
             try:
                 runner_output: BaseRunnerOutput = self.execute_fn(sched_output)  # pyright: ignore[reportAssignmentType]
             except Exception as exc:
@@ -425,6 +434,12 @@ class DiffusionEngine:
                     ]
                 )
 
+            if qstat_probe.enabled():
+                qstat_probe.emit(
+                    "dit_exec_end",
+                    req_ids=list(sched_output.scheduled_request_ids),
+                    num_waiting=self.scheduler.num_waiting_requests(),
+                )
             self._process_aborts_queue()
             self._process_rpc_queue()
             finished_req_ids = self.scheduler.update_from_output(sched_output, runner_output)

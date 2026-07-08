@@ -342,6 +342,10 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
 
     @torch.inference_mode()
     def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
+        from vllm_omni import qstat_probe
+
+        if qstat_probe.enabled():
+            qstat_probe.set_ctx(getattr(req, "request_id", None))
         if len(req.prompts) > 1:
             logger.warning(
                 """This model only supports a single prompt, not a batched request.""",

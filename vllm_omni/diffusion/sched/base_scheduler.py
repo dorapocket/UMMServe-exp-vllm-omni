@@ -150,6 +150,29 @@ class _BaseScheduler(SchedulerInterface):
             kv_prefetch_jobs=kv_prefetch_jobs,
         )
 
+        from vllm_omni import qstat_probe
+
+        if qstat_probe.enabled():
+            try:
+                waiting_steps = 0
+                for rid in self._waiting:
+                    st = self._request_states.get(rid)
+                    if st is not None:
+                        sp = getattr(st.req, "sampling_params", None)
+                        waiting_steps += int(getattr(sp, "num_inference_steps", None) or 50)
+                qstat_probe.set_role("dit")
+                qstat_probe.emit(
+                    "dit_sched",
+                    step_id=self._step_id,
+                    num_waiting=len(self._waiting),
+                    num_running=len(self._running),
+                    max_num_seqs=self.max_num_running_reqs,
+                    waiting_steps_sum=waiting_steps,
+                    running_ids=list(self._running),
+                )
+            except Exception:
+                pass
+
         # update after schedule
         self._step_id += 1
         self._finished_req_ids.clear()

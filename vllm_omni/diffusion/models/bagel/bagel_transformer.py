@@ -1993,7 +1993,18 @@ class Bagel(CFGParallelMixin, nn.Module):
         if return_trajectory_latents and len(timesteps) > 0:
             trajectory_latents.append(x_t.clone())
 
+        from vllm_omni import qstat_probe
+
+        _qstat_total_steps = len(timesteps)
+
         for i, t in enumerate(timesteps.tolist()):  # host floats; a 0-d tensor t would sync each step
+            if qstat_probe.enabled():
+                qstat_probe.emit(
+                    "dit_step",
+                    req=qstat_probe.get_ctx(),
+                    step=i,
+                    total=_qstat_total_steps,
+                )
             timestep = torch.tensor([t] * x_t.shape[0], device=x_t.device)
             if frame_condition_token_indexes is not None:
                 # Cond positions stay at t=0 (clean signal).  Matches upstream
@@ -2110,7 +2121,18 @@ class Bagel(CFGParallelMixin, nn.Module):
         if return_trajectory_latents and len(timesteps) > 0:
             trajectory_latents.append(x_t.clone())
 
+        from vllm_omni import qstat_probe
+
+        _qstat_total_steps = len(timesteps)
+
         for i, t in enumerate(timesteps.tolist()):  # host floats; a 0-d tensor t would sync each step
+            if qstat_probe.enabled():
+                qstat_probe.emit(
+                    "dit_step",
+                    req=qstat_probe.get_ctx(),
+                    step=i,
+                    total=_qstat_total_steps,
+                )
             timestep = torch.tensor([t] * x_t.shape[0], device=x_t.device)
             if frame_condition_token_indexes is not None:
                 # Cond positions stay at t=0 (clean signal).  Matches upstream

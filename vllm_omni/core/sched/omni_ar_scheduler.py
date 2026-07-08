@@ -286,6 +286,33 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             init_logger(__name__).exception("Failed to wrap scheduled_new_reqs with OmniNewRequestData")
             finished_reqs = {}
 
+        from vllm_omni import qstat_probe
+
+        if qstat_probe.enabled():
+            try:
+                remaining_running = 0
+                for req in self.running:
+                    mt = getattr(req, "max_tokens", None) or getattr(
+                        getattr(req, "sampling_params", None), "max_tokens", None) or 0
+                    remaining_running += max(0, mt - req.num_output_tokens)
+                remaining_waiting = 0
+                for req in self.waiting:
+                    mt = getattr(req, "max_tokens", None) or getattr(
+                        getattr(req, "sampling_params", None), "max_tokens", None) or 0
+                    remaining_waiting += mt
+                qstat_probe.set_role("ar")
+                qstat_probe.emit(
+                    "ar_sched",
+                    num_waiting=len(self.waiting),
+                    num_running=len(self.running),
+                    scheduled_batch=len(scheduler_output.num_scheduled_tokens),
+                    max_num_seqs=self.vllm_config.scheduler_config.max_num_seqs,
+                    remaining_tokens_running=remaining_running,
+                    remaining_tokens_waiting=remaining_waiting,
+                )
+            except Exception:
+                pass
+
         # Wrap in omni scheduler output to carry transfer metadata.
         return self._wrap_omni_scheduler_output(
             scheduler_output,
