@@ -345,6 +345,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
         from vllm_omni import qstat_probe
 
         if qstat_probe.enabled():
+            qstat_probe.set_role("dit_worker")
             qstat_probe.set_ctx(getattr(req, "request_id", None))
         if len(req.prompts) > 1:
             logger.warning(
