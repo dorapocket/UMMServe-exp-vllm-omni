@@ -36,6 +36,19 @@ from vllm_omni.metrics.modality import (
 from vllm_omni.model_extras import get_extra_body_params, get_extra_output_params
 from vllm_omni.model_extras.bagel import build_bagel_eval_engine_prompt
 
+_EVAL_ENGINE_OUTPUT_PARAMS = frozenset(
+    {
+        "eval_image_ready_monotonic_ns",
+        "eval_gpu_service_cuda_ms_by_rank",
+        "eval_gpu_service_rank_count",
+        "eval_gpu_service_gpu_ms",
+        "eval_gpu_service_source",
+        "eval_gpu_service_scope",
+        "eval_gpu_service_complete",
+        "eval_gpu_service_request_count",
+    }
+)
+
 try:
     import soundfile
 except ImportError:
@@ -240,9 +253,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 logger.warning("Failed to read model extra output params: %s", e)
             self._diffusion_extra_output_params = params
 
-        if (
-            not self._diffusion_extra_output_params
-            and "eval_image_ready_monotonic_ns" not in custom_output
+        if not self._diffusion_extra_output_params and not any(
+            key in custom_output for key in _EVAL_ENGINE_OUTPUT_PARAMS
         ):
             return None
         out = {
@@ -251,13 +263,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             if k in custom_output
         }
         # Multi-stage diffusion does not always expose a top-level
-        # ``model_class_name`` to the registry resolver.  Preserve the
-        # measurement-only engine timestamp when the stage emitted it; this
-        # changes response telemetry only and never participates in routing.
-        if "eval_image_ready_monotonic_ns" in custom_output:
-            out["eval_image_ready_monotonic_ns"] = custom_output[
-                "eval_image_ready_monotonic_ns"
-            ]
+        # ``model_class_name`` to the registry resolver.  Preserve only the
+        # explicitly enumerated measurement fields when a stage emitted them;
+        # they change response telemetry only and never participate in routing.
+        for key in _EVAL_ENGINE_OUTPUT_PARAMS:
+            if key in custom_output:
+                out[key] = custom_output[key]
         return out or None
 
     def _get_supported_speakers(self) -> set[str]:

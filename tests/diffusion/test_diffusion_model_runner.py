@@ -315,6 +315,110 @@ def test_execute_model_accepts_bare_diffusion_output_from_single_request_pipelin
     assert runner.pipeline.last_req.num_reqs == 1
 
 
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_eval_cuda_service_timing_default_off_has_no_cuda_or_output_effect(monkeypatch):
+    """Default execution must not allocate events, synchronize, or add metrics."""
+    runner = _make_runner(cache_backend=None, cache_backend_name="none")
+    runner.device = torch.device("cuda")
+    req = _make_request(skip_cache_refresh=True)
+
+    monkeypatch.delenv("VLLM_OMNI_EVAL_CUDA_SERVICE_TIMING", raising=False)
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", _fake_platform_for_peak_memory())
+
+    def _unexpected_event(*args, **kwargs):
+        raise AssertionError(f"CUDA Event created while telemetry is off: {args!r} {kwargs!r}")
+
+    monkeypatch.setattr(torch.cuda, "Event", _unexpected_event)
+
+    output = DiffusionModelRunner.execute_model(runner, req)
+
+    assert output.output == "ok"
+    assert output.custom_output == {}
+    assert runner.pipeline.forward_calls == 1
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_eval_cuda_service_timing_emits_total_single_rank_telemetry(monkeypatch):
+    runner = _make_runner(cache_backend=None, cache_backend_name="none")
+    runner.device = torch.device("cuda")
+    req = _make_request(skip_cache_refresh=True)
+    calls = []
+
+    class _FakeEvent:
+        def __init__(self, *, enable_timing):
+            assert enable_timing is True
+            calls.append("create")
+
+        def record(self):
+            calls.append("record")
+
+        def synchronize(self):
+            calls.append("synchronize")
+
+        def elapsed_time(self, end):
+            assert isinstance(end, _FakeEvent)
+            calls.append("elapsed_time")
+            return 12.5
+
+    monkeypatch.setenv("VLLM_OMNI_EVAL_CUDA_SERVICE_TIMING", "1")
+    monkeypatch.setenv("VLLM_OMNI_EVAL_CUDA_SERVICE_SCOPE", "total_request")
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", _fake_platform_for_peak_memory())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    output = DiffusionModelRunner.execute_model(runner, req)
+
+    assert output.output == "ok"
+    assert output.custom_output == {
+        "eval_gpu_service_cuda_ms_by_rank": [{"rank": 0, "elapsed_ms": 12.5}],
+        "eval_gpu_service_rank_count": 1,
+        "eval_gpu_service_gpu_ms": 12.5,
+        "eval_gpu_service_source": "torch_cuda_event_pipeline_forward",
+        "eval_gpu_service_scope": "total_request",
+        "eval_gpu_service_complete": True,
+        "eval_gpu_service_request_count": 1,
+    }
+    assert calls == ["create", "create", "record", "record", "synchronize", "elapsed_time"]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_eval_cuda_service_timing_gathers_rank_sum_and_marks_split_incomplete(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_EVAL_CUDA_SERVICE_SCOPE", "diffusion_stage")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+
+    def _all_gather_object(gathered, local):
+        assert local == {"rank": 0, "elapsed_ms": 7.0}
+        gathered[:] = [
+            {"rank": 0, "elapsed_ms": 7.0},
+            {"rank": 1, "elapsed_ms": 8.5},
+        ]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", _all_gather_object)
+
+    telemetry = model_runner_module._gather_cuda_service_telemetry(7.0, request_count=1)
+
+    assert telemetry == {
+        "eval_gpu_service_cuda_ms_by_rank": [
+            {"rank": 0, "elapsed_ms": 7.0},
+            {"rank": 1, "elapsed_ms": 8.5},
+        ],
+        "eval_gpu_service_rank_count": 2,
+        "eval_gpu_service_gpu_ms": 15.5,
+        "eval_gpu_service_source": "torch_cuda_event_pipeline_forward",
+        "eval_gpu_service_scope": "diffusion_stage",
+        "eval_gpu_service_complete": False,
+        "eval_gpu_service_request_count": 1,
+    }
+
+
 class _BatchPipeline:
     """Pipeline returning a configurable list of outputs from forward()."""
 

@@ -129,6 +129,13 @@ BAGEL_EXTRA_OUTPUT_PARAMS = frozenset(
         "think_text",
         "eval_token_monotonic_ns",
         "eval_image_ready_monotonic_ns",
+        "eval_gpu_service_cuda_ms_by_rank",
+        "eval_gpu_service_rank_count",
+        "eval_gpu_service_gpu_ms",
+        "eval_gpu_service_source",
+        "eval_gpu_service_scope",
+        "eval_gpu_service_complete",
+        "eval_gpu_service_request_count",
     }
 )
 BAGEL_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES = True

@@ -134,6 +134,25 @@ class BagelEvalUnderstandingTest(unittest.TestCase):
             {"eval_image_ready_monotonic_ns": stamp}
         ), {"eval_image_ready_monotonic_ns": stamp})
 
+    def test_multistage_gpu_service_telemetry_survives_empty_registry_resolution(self) -> None:
+        serving = object.__new__(OmniOpenAIServingChat)
+        serving._diffusion_extra_output_params = frozenset()
+        telemetry = {
+            "eval_gpu_service_cuda_ms_by_rank": [
+                {"rank": 0, "elapsed_ms": 11.0}
+            ],
+            "eval_gpu_service_rank_count": 1,
+            "eval_gpu_service_gpu_ms": 11.0,
+            "eval_gpu_service_source": "torch_cuda_event_pipeline_forward",
+            "eval_gpu_service_scope": "diffusion_stage",
+            "eval_gpu_service_complete": False,
+            "eval_gpu_service_request_count": 1,
+        }
+        self.assertEqual(
+            serving._get_diffusion_extra_output_params(telemetry),
+            telemetry,
+        )
+
     def test_image_ready_stamp_survives_stage_process_transport(self) -> None:
         stamp = 123_456_789
         output = OmniRequestOutput.from_diffusion(
