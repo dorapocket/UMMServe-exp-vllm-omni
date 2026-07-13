@@ -17,5 +17,7 @@ SENSENOVA_U1_EXTRA_BODY_PARAMS = frozenset(
 SENSENOVA_U1_EXTRA_OUTPUT_PARAMS = frozenset(
     {
         "think_text",
+        "eval_token_monotonic_ns",
+        "eval_image_ready_monotonic_ns",
     }
 )

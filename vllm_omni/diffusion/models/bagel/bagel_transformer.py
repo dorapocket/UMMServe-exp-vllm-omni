@@ -9,6 +9,7 @@
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+import time
 
 import numpy as np
 import torch
@@ -1745,6 +1746,7 @@ class Bagel(CFGParallelMixin, nn.Module):
         """
         step = 0
         generated_sequence = []
+        token_monotonic_ns: list[int] = []
         curr_tokens = packed_start_tokens
         while step < max_length:
             generated_sequence.append(curr_tokens)
@@ -1769,13 +1771,20 @@ class Bagel(CFGParallelMixin, nn.Module):
             else:
                 curr_tokens = torch.argmax(pred_logits, dim=-1)
 
+            # The scalar check synchronizes the prediction. Keep only
+            # non-EOS token-ready instants; this is measurement-only state.
+            is_eos = bool(end_token_id is not None and curr_tokens[0].item() == end_token_id)
+            if not is_eos:
+                token_monotonic_ns.append(time.perf_counter_ns())
+
             packed_query_position_ids = packed_query_position_ids + 1
             step += 1
 
-            if end_token_id is not None and curr_tokens[0] == end_token_id:
+            if is_eos:
                 break
 
         output_device = generated_sequence[0].device
+        self._eval_last_token_monotonic_ns = token_monotonic_ns
         return torch.stack([i.to(output_device) for i in generated_sequence], dim=0)
 
     def generate_image(

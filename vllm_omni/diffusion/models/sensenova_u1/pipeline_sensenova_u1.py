@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from collections.abc import Iterable
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -789,6 +790,7 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
         eos_token_id = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
         think_end_token_id = self.tokenizer.convert_tokens_to_ids("</think>")
         think_token_ids = []
+        token_monotonic_ns: list[int] = []
         next_token = torch.argmax(prefix_outputs.logits[:, -1, :], dim=-1)
 
         for _ in range(max_think_tokens):
@@ -800,9 +802,14 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
                 past_key_values = outputs.past_key_values
                 t_idx += 1
                 think_token_ids.append(token_item)
+                token_monotonic_ns.append(time.perf_counter_ns())
                 break
 
             think_token_ids.append(token_item)
+            # Tensor.item() above synchronizes this prediction. CLOCK_MONOTONIC
+            # is process-independent on one host, so the replay client can map
+            # it to its own submit clock without adding a CUDA synchronization.
+            token_monotonic_ns.append(time.perf_counter_ns())
             outputs = self._ar_step(next_token, t_idx, past_key_values)
             past_key_values = outputs.past_key_values
             t_idx += 1
@@ -817,6 +824,7 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
         t_idx = self._append_text_tokens_to_cache(past_key_values, t_idx, append_ids)
 
         think_text = self.tokenizer.decode(think_token_ids, skip_special_tokens=False)
+        self._eval_last_token_monotonic_ns = token_monotonic_ns
         return past_key_values, t_idx, think_text
 
     def _append_text_tokens_to_cache(self, cache, t_idx, input_ids):
@@ -862,6 +870,7 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
         """Autoregressive text decoding seeded from prefix logits."""
         eos_token_id = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
         generated_ids: list[int] = []
+        token_monotonic_ns: list[int] = []
 
         logits = prefix_logits[:, -1, :]
         for _ in range(max_tokens):
@@ -875,11 +884,13 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
             if token_id == eos_token_id:
                 break
             generated_ids.append(token_id)
+            token_monotonic_ns.append(time.perf_counter_ns())
             outputs = self._ar_step(next_token, t_idx, past_key_values)
             past_key_values = outputs.past_key_values
             logits = outputs.logits[:, -1, :]
             t_idx += 1
 
+        self._eval_last_token_monotonic_ns = token_monotonic_ns
         return self.tokenizer.decode(generated_ids, skip_special_tokens=True)
 
     def _build_chat_query(self, prompt, has_images=False):
@@ -939,7 +950,12 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
         logger.info("Text generation: %d chars", len(text_output))
         return DiffusionOutput(
             output=text_output,
-            custom_output={"text_output": text_output},
+            custom_output={
+                "text_output": text_output,
+                "eval_token_monotonic_ns": list(
+                    getattr(self, "_eval_last_token_monotonic_ns", [])
+                ),
+            },
         )
 
     # -----------------------------------------------------------------------
@@ -980,6 +996,9 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
             batch_size=int(extra_args.get("batch_size", 1)),
             seed=int(req.sampling_params.seed) if req.sampling_params.seed is not None else 42,
             think_mode=bool(extra_args.get("think", False)),
+            # ``max_tokens`` is already an advertised SenseNova extra-body
+            # parameter; upstream only failed to plumb it to integrated think.
+            max_think_tokens=int(extra_args.get("max_tokens", 1024)),
             t_eps=float(extra_args.get("t_eps", 0.02)),
         )
 
@@ -1277,7 +1296,12 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
             )
             past_kv_cond = outputs_cond.past_key_values
             t_index_cond = indexes_cond[0].max().item()
-            past_kv_cond, t_index_cond, think_text = self._generate_think(outputs_cond, past_kv_cond, t_index_cond)
+            past_kv_cond, t_index_cond, think_text = self._generate_think(
+                outputs_cond,
+                past_kv_cond,
+                t_index_cond,
+                max_think_tokens=p.max_think_tokens,
+            )
             indexes_image_cond = self._build_t2i_image_indexes(ns.token_h, ns.token_w, t_index_cond + 1, self.device)
         else:
             past_kv_cond, _ = self._t2i_prefix_forward(input_ids_cond, indexes_cond, mask_cond)
@@ -1353,6 +1377,7 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
                 outputs_cond,
                 past_kv_cond,
                 t_index_cond,
+                max_think_tokens=p.max_think_tokens,
             )
             idx_image_cond = self._build_t2i_image_indexes(
                 ns.token_h,
@@ -1457,9 +1482,12 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
 
         images = _to_pil(image_prediction)
         img = images[0] if images else None
-        custom = {}
+        custom = {"eval_image_ready_monotonic_ns": time.perf_counter_ns()}
         if think_text:
             custom["think_text"] = think_text
+            custom["eval_token_monotonic_ns"] = list(
+                getattr(self, "_eval_last_token_monotonic_ns", [])
+            )
         return DiffusionOutput(output=img, custom_output=custom)
 
     # -----------------------------------------------------------------------

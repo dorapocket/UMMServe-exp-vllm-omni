@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -740,7 +741,12 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
 
             return DiffusionOutput(
                 output=text_output,
-                custom_output={"text_output": text_output},
+                custom_output={
+                    "text_output": text_output,
+                    "eval_token_monotonic_ns": list(
+                        getattr(self.bagel, "_eval_last_token_monotonic_ns", [])
+                    ),
+                },
                 stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
             )
 
@@ -830,6 +836,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
             )
 
         img = self._decode_image_from_latent(self.bagel, self.vae, latents[0], image_shape)
+        image_ready_monotonic_ns = time.perf_counter_ns()
 
         # Build trajectory output when requested
         trajectory_latents_stacked: torch.Tensor | None = None
@@ -850,6 +857,10 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
         custom = {}
         if think_text is not None:
             custom["think_text"] = think_text
+            custom["eval_token_monotonic_ns"] = list(
+                getattr(self.bagel, "_eval_last_token_monotonic_ns", [])
+            )
+        custom["eval_image_ready_monotonic_ns"] = image_ready_monotonic_ns
         # Mirror the PIL image into ``custom_output`` so callers reading via
         # the orchestrator IPC boundary (which strips the bare ``output``
         # field) can still recover the result.  ``video_frames`` already

@@ -69,6 +69,8 @@ BAGEL_EXTRA_OUTPUT_PARAMS = frozenset(
     {
         "text_output",
         "think_text",
+        "eval_token_monotonic_ns",
+        "eval_image_ready_monotonic_ns",
     }
 )
 BAGEL_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES = True
