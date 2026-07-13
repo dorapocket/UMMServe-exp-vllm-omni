@@ -422,6 +422,17 @@ def _build_t2i_query(prompt_text, system_message=None, append_text=None):
     return query
 
 
+def _build_understanding_query(prompt_text, has_image=False):
+    """E1 independent-AR prefix: optional image, no T2I system, open think."""
+    if has_image and "<image>" not in prompt_text:
+        prompt_text = "<image>\n" + prompt_text
+    return _build_t2i_query(
+        prompt_text,
+        system_message="",
+        append_text="<think>\n",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Patchify / Unpatchify
 # ---------------------------------------------------------------------------
@@ -922,7 +933,11 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
 
         if input_images is not None:
             pixel_values, grid_hw = self._prepare_input_images(input_images)
-            query = self._build_chat_query(p.prompt, has_images=True)
+            query = (
+                _build_understanding_query(p.prompt, has_image=True)
+                if think_only
+                else self._build_chat_query(p.prompt, has_images=True)
+            )
             # Expand <image> placeholders
             for i in range(grid_hw.shape[0]):
                 h, w = grid_hw[i]
@@ -938,15 +953,9 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
             )
         else:
             if think_only:
-                # Byte-identical to UMMServe's native SenseNova reasoning
-                # pre-pass: build_t2i_query(prompt, SYSTEM_MESSAGE_FOR_GEN,
-                # "<think>\n").  This is deliberately opt-in so normal Omni
-                # text completion semantics remain unchanged.
-                query = _build_t2i_query(
-                    p.prompt,
-                    system_message=SYSTEM_MESSAGE_FOR_GEN,
-                    append_text="<think>\n",
-                )
+                # Deliberately opt-in so normal Omni text completion semantics
+                # remain unchanged. Formal E1 supplies an input image here.
+                query = _build_understanding_query(p.prompt, has_image=False)
             else:
                 query = self._build_chat_query(p.prompt, has_images=False)
             input_ids, indexes, mask = self._build_t2i_text_inputs(query)

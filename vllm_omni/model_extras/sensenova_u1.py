@@ -12,11 +12,11 @@ SENSENOVA_U1_EXTRA_BODY_PARAMS = frozenset(
         "t_eps",
         "img_cfg_scale",
         "max_tokens",
-        # Evaluation-only compatibility controls.  The UMMServe independent
-        # AR path runs the model's native image-reasoning pre-pass (the prompt
-        # ends in an open ``<think>`` block) and naturally stops at either
-        # ``</think>`` or EOS.  Single-stage Omni otherwise runs a complete
-        # assistant turn, which is a different semantic task.
+        # Evaluation-only compatibility controls.  E1 independent AR is an
+        # image-conditioned understanding question whose assistant prefix ends
+        # in an open ``<think>`` block and naturally stops at ``</think>``/EOS.
+        # Single-stage Omni otherwise runs a complete assistant turn, which is
+        # a different semantic task.
         "eval_think_only",
         "ignore_eos",
     }
