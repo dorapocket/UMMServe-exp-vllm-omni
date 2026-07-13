@@ -1,10 +1,18 @@
 """CPU-only regression tests for the E1 BAGEL understanding contract."""
 
 import unittest
+from types import SimpleNamespace
+
+import torch
+from torch import nn
 
 from vllm_omni.distributed.omni_connectors.utils.serialization import (
     OmniMsgpackDecoder,
     OmniMsgpackEncoder,
+)
+from vllm_omni.diffusion.models.bagel.pipeline_bagel import (
+    SiglipNaViTWrapper,
+    _restore_siglip_patch_conv_weight,
 )
 from vllm_omni.entrypoints.openai.serving_chat import (
     OmniOpenAIServingChat,
@@ -20,6 +28,49 @@ from vllm_omni.outputs import OmniRequestOutput
 
 
 class BagelEvalUnderstandingTest(unittest.TestCase):
+    def test_flat_siglip_patch_weight_restores_official_column_order(self) -> None:
+        conv = torch.arange(2 * 3 * 2 * 2, dtype=torch.float32).reshape(2, 3, 2, 2)
+        official_flat = conv.permute(0, 2, 3, 1).reshape(2, -1)
+        restored = _restore_siglip_patch_conv_weight(
+            official_flat, tuple(conv.shape)
+        )
+        torch.testing.assert_close(restored, conv)
+        self.assertFalse(torch.equal(official_flat.view_as(conv), conv))
+
+    def test_siglip_wrapper_applies_checkpoint_post_layernorm(self) -> None:
+        class Encoder(nn.Module):
+            def forward(self, *, inputs_embeds, attention_mask):
+                del attention_mask
+                return SimpleNamespace(last_hidden_state=inputs_embeds)
+
+        class AddOne(nn.Module):
+            def forward(self, value):
+                return value + 1
+
+        class Embeddings(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.patch_embedding = nn.Conv2d(1, 1, 1, bias=False)
+                self.patch_embedding.weight.data.fill_(1)
+                self.position_embedding = nn.Embedding(1, 1)
+                self.position_embedding.weight.data.zero_()
+
+        class Vision(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embeddings = Embeddings()
+                self.encoder = Encoder()
+                self.post_layernorm = AddOne()
+
+        wrapper = SiglipNaViTWrapper(Vision())
+        output = wrapper(
+            packed_pixel_values=torch.zeros((1, 1)),
+            packed_flattened_position_ids=torch.zeros(1, dtype=torch.long),
+            cu_seqlens=torch.tensor([0, 1], dtype=torch.int32),
+            max_seqlen=1,
+        )
+        torch.testing.assert_close(output, torch.ones((1, 1)))
+
     def test_understanding_prompt_matches_official_interleave_order(self) -> None:
         prompt = build_bagel_vlm_understanding_prompt(
             "Does the fruit look ripe?", with_image=True

@@ -149,7 +149,34 @@ class SiglipNaViTWrapper(nn.Module):
             mask[..., start:end, start:end] = 0.0
 
         outputs = self.vision_model.encoder(inputs_embeds=hidden_states, attention_mask=mask)
-        return outputs.last_hidden_state.squeeze(0)
+        # Match the official BAGEL SiglipNaViTModel forward contract.  The
+        # connector was trained on post-normalized vision features; omitting
+        # this layer leaves fluent AR decode but destroys image grounding.
+        last_hidden_state = self.vision_model.post_layernorm(outputs.last_hidden_state)
+        return last_hidden_state.squeeze(0)
+
+
+def _restore_siglip_patch_conv_weight(
+    tensor: torch.Tensor,
+    target_shape: tuple[int, ...],
+) -> torch.Tensor:
+    """Restore BAGEL's flattened ``(P, P, C)`` patch-weight column order."""
+    if len(target_shape) != 4 or tensor.ndim != 2:
+        raise ValueError("SigLIP patch conversion requires 2D source and 4D target")
+    out_channels, in_channels, patch_h, patch_w = target_shape
+    expected = out_channels * in_channels * patch_h * patch_w
+    if tensor.numel() != expected:
+        raise ValueError(
+            f"SigLIP patch weight has {tensor.numel()} values, expected {expected}"
+        )
+    # Official BAGEL converts Conv2d -> Linear with
+    # weight.permute(0, 2, 3, 1).reshape(O, P*P*C).  Invert that exact layout;
+    # a direct view(O, C, P, P) silently scrambles image channels/spatial axes.
+    return (
+        tensor.reshape(out_channels, patch_h, patch_w, in_channels)
+        .permute(0, 3, 1, 2)
+        .contiguous()
+    )
 
 
 class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProfilerMixin):
@@ -1038,8 +1065,9 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
                                 if shapes.get(cand) is not None:
                                     target_shape = shapes[cand]
                                     if tensor.numel() == torch.prod(torch.tensor(target_shape)):
-                                        # Reshape tensor to match target
-                                        tensor = tensor.view(target_shape)
+                                        tensor = _restore_siglip_patch_conv_weight(
+                                            tensor, target_shape
+                                        )
                                         picked = cand
                                         break
 
