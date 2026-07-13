@@ -126,6 +126,14 @@ from vllm_omni.utils.audio import audio_chunk_pcm_bytes, audio_chunk_sample_rate
 logger = init_logger(__name__)
 
 
+def _is_single_stage_bagel_eval_serving(serving: Any) -> bool:
+    """Detect both diffusion-only and unified-server single-stage layouts."""
+    return bool(
+        getattr(serving, "_diffusion_mode", False)
+        or is_single_stage_diffusion(getattr(serving, "engine_client", None))
+    )
+
+
 async def _identity_async(value: Any) -> Any:
     return value
 
@@ -549,7 +557,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     "prompt": build_bagel_eval_engine_prompt(
                         extracted_prompt,
                         with_image=True,
-                        single_stage_diffusion=self._diffusion_mode,
+                        single_stage_diffusion=_is_single_stage_bagel_eval_serving(self),
                     ),
                     "modalities": ["text"],
                     "multi_modal_data": {"image": img},

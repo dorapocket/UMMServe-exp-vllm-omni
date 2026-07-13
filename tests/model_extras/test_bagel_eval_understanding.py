@@ -6,7 +6,10 @@ from vllm_omni.distributed.omni_connectors.utils.serialization import (
     OmniMsgpackDecoder,
     OmniMsgpackEncoder,
 )
-from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+from vllm_omni.entrypoints.openai.serving_chat import (
+    OmniOpenAIServingChat,
+    _is_single_stage_bagel_eval_serving,
+)
 from vllm_omni.model_extras.bagel import (
     BAGEL_EXTRA_BODY_PARAMS,
     BAGEL_VLM_THINK_SYSTEM_PROMPT,
@@ -47,6 +50,30 @@ class BagelEvalUnderstandingTest(unittest.TestCase):
             build_bagel_vlm_understanding_prompt(question, with_image=True),
         )
         self.assertEqual(split_prompt.count(BAGEL_VLM_THINK_SYSTEM_PROMPT), 1)
+
+    def test_single_stage_detection_covers_unified_omni_server(self) -> None:
+        diffusion_only = type("Serving", (), {
+            "_diffusion_mode": True,
+            "engine_client": None,
+        })()
+        unified_single = type("Serving", (), {
+            "_diffusion_mode": False,
+            "engine_client": type("Engine", (), {
+                "stage_configs": [type("Stage", (), {"stage_type": "diffusion"})()],
+            })(),
+        })()
+        multi_stage = type("Serving", (), {
+            "_diffusion_mode": False,
+            "engine_client": type("Engine", (), {
+                "stage_configs": [
+                    type("Stage", (), {"stage_type": "llm"})(),
+                    type("Stage", (), {"stage_type": "diffusion"})(),
+                ],
+            })(),
+        })()
+        self.assertTrue(_is_single_stage_bagel_eval_serving(diffusion_only))
+        self.assertTrue(_is_single_stage_bagel_eval_serving(unified_single))
+        self.assertFalse(_is_single_stage_bagel_eval_serving(multi_stage))
 
     def test_multistage_image_ready_stamp_survives_empty_registry_resolution(self) -> None:
         serving = object.__new__(OmniOpenAIServingChat)
