@@ -866,9 +866,12 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
         max_tokens=512,
         do_sample=False,
         temperature=0.7,
+        stop_on_think_end=False,
+        ignore_eos=False,
     ):
         """Autoregressive text decoding seeded from prefix logits."""
         eos_token_id = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
+        think_end_token_id = self.tokenizer.convert_tokens_to_ids("</think>")
         generated_ids: list[int] = []
         token_monotonic_ns: list[int] = []
 
@@ -881,7 +884,13 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
                 next_token = torch.argmax(logits, dim=-1)
 
             token_id = next_token.item()
-            if token_id == eos_token_id:
+            if not ignore_eos and token_id == eos_token_id:
+                break
+            if not ignore_eos and stop_on_think_end and token_id == think_end_token_id:
+                # vLLM's SamplingParams counts a sampled stop_token_id as work,
+                # while omitting it from the returned text.  Preserve the same
+                # convention so UMMServe and Omni report comparable token work.
+                token_monotonic_ns.append(time.perf_counter_ns())
                 break
             generated_ids.append(token_id)
             token_monotonic_ns.append(time.perf_counter_ns())
@@ -908,6 +917,8 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
         max_tokens = int(extra_args.get("max_tokens", 512))
         do_sample = bool(extra_args.get("do_sample", False))
         temperature = float(extra_args.get("temperature", 0.7))
+        think_only = bool(extra_args.get("eval_think_only", False))
+        ignore_eos = bool(extra_args.get("ignore_eos", False))
 
         if input_images is not None:
             pixel_values, grid_hw = self._prepare_input_images(input_images)
@@ -926,7 +937,18 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
                 use_cache=True,
             )
         else:
-            query = self._build_chat_query(p.prompt, has_images=False)
+            if think_only:
+                # Byte-identical to UMMServe's native SenseNova reasoning
+                # pre-pass: build_t2i_query(prompt, SYSTEM_MESSAGE_FOR_GEN,
+                # "<think>\n").  This is deliberately opt-in so normal Omni
+                # text completion semantics remain unchanged.
+                query = _build_t2i_query(
+                    p.prompt,
+                    system_message=SYSTEM_MESSAGE_FOR_GEN,
+                    append_text="<think>\n",
+                )
+            else:
+                query = self._build_chat_query(p.prompt, has_images=False)
             input_ids, indexes, mask = self._build_t2i_text_inputs(query)
             outputs = self.language_model(
                 input_ids=input_ids,
@@ -946,6 +968,8 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
             max_tokens=max_tokens,
             do_sample=do_sample,
             temperature=temperature,
+            stop_on_think_end=think_only,
+            ignore_eos=ignore_eos,
         )
         logger.info("Text generation: %d chars", len(text_output))
         return DiffusionOutput(
