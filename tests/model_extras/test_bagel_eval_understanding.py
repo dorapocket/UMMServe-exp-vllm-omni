@@ -10,6 +10,7 @@ from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 from vllm_omni.model_extras.bagel import (
     BAGEL_EXTRA_BODY_PARAMS,
     BAGEL_VLM_THINK_SYSTEM_PROMPT,
+    build_bagel_eval_engine_prompt,
     build_bagel_vlm_understanding_prompt,
 )
 from vllm_omni.outputs import OmniRequestOutput
@@ -31,6 +32,21 @@ class BagelEvalUnderstandingTest(unittest.TestCase):
 
     def test_eval_switch_is_explicitly_declared(self) -> None:
         self.assertIn("eval_understanding", BAGEL_EXTRA_BODY_PARAMS)
+
+    def test_topology_specific_engine_prompt_avoids_double_wrapping(self) -> None:
+        question = "Does the fruit look ripe?"
+        replica_prompt = build_bagel_eval_engine_prompt(
+            question, with_image=True, single_stage_diffusion=True
+        )
+        split_prompt = build_bagel_eval_engine_prompt(
+            question, with_image=True, single_stage_diffusion=False
+        )
+        self.assertEqual(replica_prompt, question)
+        self.assertEqual(
+            split_prompt,
+            build_bagel_vlm_understanding_prompt(question, with_image=True),
+        )
+        self.assertEqual(split_prompt.count(BAGEL_VLM_THINK_SYSTEM_PROMPT), 1)
 
     def test_multistage_image_ready_stamp_survives_empty_registry_resolution(self) -> None:
         serving = object.__new__(OmniOpenAIServingChat)

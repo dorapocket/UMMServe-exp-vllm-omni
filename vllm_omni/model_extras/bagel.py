@@ -42,6 +42,25 @@ def build_bagel_vlm_understanding_prompt(
     return "".join(parts)
 
 
+def build_bagel_eval_engine_prompt(
+    question: str,
+    *,
+    with_image: bool,
+    single_stage_diffusion: bool,
+) -> str:
+    """Build the topology-specific engine input for eval understanding.
+
+    Multi-stage BAGEL sends the prompt to the AR engine, so it needs the
+    complete official interleave layout here.  The single-stage diffusion
+    pipeline constructs that same layout internally around its manually
+    prefetched ViT context; passing the wrapped layout to it would duplicate
+    the system/image/question segments.
+    """
+    if single_stage_diffusion:
+        return question
+    return build_bagel_vlm_understanding_prompt(question, with_image=with_image)
+
+
 def build_text_to_image_prompt(
     prompt: str,
     negative_prompt: str | None,

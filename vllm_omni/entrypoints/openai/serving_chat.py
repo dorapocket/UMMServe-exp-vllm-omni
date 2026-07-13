@@ -34,7 +34,7 @@ from vllm_omni.metrics.modality import (
     observe_audio_streaming_finalize,
 )
 from vllm_omni.model_extras import get_extra_body_params, get_extra_output_params
-from vllm_omni.model_extras.bagel import build_bagel_vlm_understanding_prompt
+from vllm_omni.model_extras.bagel import build_bagel_eval_engine_prompt
 
 try:
     import soundfile
@@ -546,8 +546,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 img_bytes = base64.b64decode(reference_images[0])
                 img = Image.open(BytesIO(img_bytes)).convert("RGB")
                 tprompt = {
-                    "prompt": build_bagel_vlm_understanding_prompt(
-                        extracted_prompt, with_image=True
+                    "prompt": build_bagel_eval_engine_prompt(
+                        extracted_prompt,
+                        with_image=True,
+                        single_stage_diffusion=self._diffusion_mode,
                     ),
                     "modalities": ["text"],
                     "multi_modal_data": {"image": img},
