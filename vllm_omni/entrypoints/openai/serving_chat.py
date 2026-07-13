@@ -34,6 +34,7 @@ from vllm_omni.metrics.modality import (
     observe_audio_streaming_finalize,
 )
 from vllm_omni.model_extras import get_extra_body_params, get_extra_output_params
+from vllm_omni.model_extras.bagel import build_bagel_vlm_understanding_prompt
 
 try:
     import soundfile
@@ -231,9 +232,24 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 logger.warning("Failed to read model extra output params: %s", e)
             self._diffusion_extra_output_params = params
 
-        if not self._diffusion_extra_output_params:
+        if (
+            not self._diffusion_extra_output_params
+            and "eval_image_ready_monotonic_ns" not in custom_output
+        ):
             return None
-        out = {k: custom_output[k] for k in self._diffusion_extra_output_params if k in custom_output}
+        out = {
+            k: custom_output[k]
+            for k in (self._diffusion_extra_output_params or ())
+            if k in custom_output
+        }
+        # Multi-stage diffusion does not always expose a top-level
+        # ``model_class_name`` to the registry resolver.  Preserve the
+        # measurement-only engine timestamp when the stage emitted it; this
+        # changes response telemetry only and never participates in routing.
+        if "eval_image_ready_monotonic_ns" in custom_output:
+            out["eval_image_ready_monotonic_ns"] = custom_output[
+                "eval_image_ready_monotonic_ns"
+            ]
         return out or None
 
     def _get_supported_speakers(self) -> set[str]:
@@ -506,6 +522,50 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 logger.warning("Failed to build image-generation prompt for omni multistage: %s", e)
                 _image_gen_height = None
                 _image_gen_width = None
+        elif (
+            request.modalities
+            and ("text" in request.modalities)
+            and self._truthy_extra_body_flag(request, "eval_understanding")
+        ):
+            # BAGEL E1 correctness contract.  The normal chat template is a
+            # generic Qwen assistant prompt, while the official BAGEL
+            # InterleaveInferencer uses a VLM reasoning system segment,
+            # ViT-only image, then the user question.  Rebuild only requests
+            # carrying the explicit eval flag and still feed them through the
+            # existing OmniBagel multimodal processor/AR engine.
+            try:
+                extracted_prompt, reference_images = self._extract_diffusion_prompt_and_images_from_messages(
+                    request.messages
+                )
+                if not extracted_prompt:
+                    return self.create_error_response("No understanding question found in messages")
+                if len(reference_images) != 1:
+                    return self.create_error_response(
+                        "BAGEL eval_understanding requires exactly one input image"
+                    )
+                img_bytes = base64.b64decode(reference_images[0])
+                img = Image.open(BytesIO(img_bytes)).convert("RGB")
+                tprompt = {
+                    "prompt": build_bagel_vlm_understanding_prompt(
+                        extracted_prompt, with_image=True
+                    ),
+                    "modalities": ["text"],
+                    "multi_modal_data": {"image": img},
+                    "multi_modal_uuids": {"image": [f"{request_id}-image-0"]},
+                }
+                engine_prompts = [tprompt]
+                extra_body = (
+                    getattr(request, "extra_body", None)
+                    or getattr(request, "model_extra", None)
+                    or {}
+                )
+            except Exception as e:
+                logger.warning("Failed to build BAGEL understanding prompt: %s", e)
+                return self.create_error_response(
+                    f"Failed to build BAGEL understanding prompt: {e}"
+                )
+            _image_gen_height = None
+            _image_gen_width = None
         elif request.modalities and ("text" in request.modalities) and is_single_stage_diffusion(self.engine_client):
             # Single-stage diffusion text output (img2text / text2text).
             # Build a diffusion-style prompt with modalities=["text"] so the

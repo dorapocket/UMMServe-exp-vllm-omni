@@ -8,6 +8,40 @@ from typing import Any
 from PIL import Image
 
 
+# Byte-for-byte copy of the image-understanding thinking instruction in the
+# official BAGEL ``InterleaveInferencer``.  Keep this separate from the image
+# generation planning prompt: the latter asks the model to plan an answer
+# *image* and is not a valid VQA/understanding workload.
+BAGEL_VLM_THINK_SYSTEM_PROMPT = (
+    "You should first think about the reasoning process in the mind and then "
+    "provide the user with the answer. \n"
+    "The reasoning process is enclosed within <think> </think> tags, "
+    "i.e. <think> reasoning process here </think> answer here"
+)
+
+
+def build_bagel_vlm_understanding_prompt(
+    question: str,
+    *,
+    with_image: bool,
+) -> str:
+    """Return the official BAGEL understanding token-layout as text.
+
+    The reference inferencer appends three contexts in order: wrapped VLM
+    system instruction, ViT-only image, wrapped user question, then a start
+    token for AR generation.  Keeping the construction here lets the split
+    VLM path and the single-stage compatibility path share one auditable
+    contract without changing either scheduler.
+    """
+    parts = [
+        f"<|im_start|>{BAGEL_VLM_THINK_SYSTEM_PROMPT}<|im_end|>",
+    ]
+    if with_image:
+        parts.append("<|vision_start|><|image_pad|><|vision_end|>")
+    parts.extend((f"<|im_start|>{question}<|im_end|>", "<|im_start|>"))
+    return "".join(parts)
+
+
 def build_text_to_image_prompt(
     prompt: str,
     negative_prompt: str | None,
@@ -63,6 +97,11 @@ BAGEL_EXTRA_BODY_PARAMS = frozenset(
         "do_sample",
         "text_temperature",
         "timestep_shift",
+        # Evaluation-only compatibility switch.  It selects BAGEL's existing
+        # VLM image-understanding path; it does not alter scheduling/execution
+        # policy.  Kept explicit so unknown request fields cannot silently
+        # change model behavior.
+        "eval_understanding",
     }
 )
 BAGEL_EXTRA_OUTPUT_PARAMS = frozenset(
