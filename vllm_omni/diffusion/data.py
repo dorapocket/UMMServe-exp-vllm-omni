@@ -549,6 +549,10 @@ def resolve_model_class_name(model: str | None, diffusion_load_format: str = "de
         return "LancePipeline"
     if model_type == "neo_chat":
         return "SenseNovaU1Pipeline"
+    if model_type == "janus_flow" or "JanusFlowPipeline" in architectures:
+        return "JanusFlowPipeline"
+    if model_type == "custom_show_o2" or "CustomShowO2ForConditionalGeneration" in architectures:
+        return "ShowO2Pipeline"
     if "BailingMM2NativeForConditionalGeneration" in architectures or model_type in (
         "bailingmm_moe_v2_lite",
         "ming_flash_omni",
@@ -1131,6 +1135,14 @@ class OmniDiffusionConfig:
                     self.update_multimodal_support()
                 elif model_type == "neo_chat":
                     self.model_class_name = "SenseNovaU1Pipeline"
+                    self.tf_model_config = TransformerConfig()
+                    self.update_multimodal_support()
+                elif model_type == "janus_flow" or "JanusFlowPipeline" in architectures:
+                    self.model_class_name = "JanusFlowPipeline"
+                    self.tf_model_config = TransformerConfig()
+                    self.update_multimodal_support()
+                elif model_type == "custom_show_o2" or "CustomShowO2ForConditionalGeneration" in architectures:
+                    self.model_class_name = "ShowO2Pipeline"
                     self.tf_model_config = TransformerConfig()
                     self.update_multimodal_support()
                 elif "BailingMM2NativeForConditionalGeneration" in architectures or model_type in (

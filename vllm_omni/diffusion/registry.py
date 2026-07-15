@@ -241,6 +241,16 @@ _DIFFUSION_MODELS = {
         "pipeline_sensenova_u1",
         "SenseNovaU1Pipeline",
     ),
+    "JanusFlowPipeline": (
+        "janus_flow",
+        "pipeline_janus_flow",
+        "JanusFlowPipeline",
+    ),
+    "ShowO2Pipeline": (
+        "show_o2",
+        "pipeline_show_o2",
+        "ShowO2Pipeline",
+    ),
     "AudioXPipeline": (
         "audiox",
         "pipeline_audiox",
@@ -530,6 +540,8 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "OmniVoicePipeline": "get_omnivoice_post_process_func",
     "DreamIDOmniPipeline": "get_dreamid_omni_post_process_func",
     "SenseNovaU1Pipeline": "get_sensenova_u1_post_process_func",
+    "JanusFlowPipeline": "get_janus_flow_post_process_func",
+    "ShowO2Pipeline": "get_show_o2_post_process_func",
     "Cosmos3OmniDiffusersPipeline": "get_cosmos3_post_process_func",
     "HiDreamImagePipeline": "get_hidream_image_post_process_func",
     "StableDiffusionXLPipeline": "get_sdxl_image_post_process_func",

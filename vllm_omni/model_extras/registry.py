@@ -46,9 +46,17 @@ from vllm_omni.model_extras.mammothmodal2_preview import (
 from vllm_omni.model_extras.mammothmodal2_preview import (
     build_text_to_image_prompt as build_mammothmoda2_text_to_image_prompt,
 )
+from vllm_omni.model_extras.janus_flow import (
+    JANUS_FLOW_EXTRA_BODY_PARAMS,
+    JANUS_FLOW_EXTRA_OUTPUT_PARAMS,
+)
 from vllm_omni.model_extras.sensenova_u1 import (
     SENSENOVA_U1_EXTRA_BODY_PARAMS,
     SENSENOVA_U1_EXTRA_OUTPUT_PARAMS,
+)
+from vllm_omni.model_extras.show_o2 import (
+    SHOW_O2_EXTRA_BODY_PARAMS,
+    SHOW_O2_EXTRA_OUTPUT_PARAMS,
 )
 from vllm_omni.model_extras.vace import (
     VACE_EXTRA_BODY_PARAMS,
@@ -136,6 +144,14 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
     "SenseNovaU1Pipeline": {
         "extra_body_params": SENSENOVA_U1_EXTRA_BODY_PARAMS,
         "extra_output_params": SENSENOVA_U1_EXTRA_OUTPUT_PARAMS,
+    },
+    "JanusFlowPipeline": {
+        "extra_body_params": JANUS_FLOW_EXTRA_BODY_PARAMS,
+        "extra_output_params": JANUS_FLOW_EXTRA_OUTPUT_PARAMS,
+    },
+    "ShowO2Pipeline": {
+        "extra_body_params": SHOW_O2_EXTRA_BODY_PARAMS,
+        "extra_output_params": SHOW_O2_EXTRA_OUTPUT_PARAMS,
     },
     "Cosmos3OmniDiffusersPipeline": {
         "extra_body_params": COSMOS3_EXTRA_BODY_PARAMS,
