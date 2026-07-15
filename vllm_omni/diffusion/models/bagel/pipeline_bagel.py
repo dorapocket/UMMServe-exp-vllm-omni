@@ -663,6 +663,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
 
         if think_enabled and injected_kv is None:
             max_think_tokens = int(extra_args.get("max_think_tokens", 1000))
+            ignore_eos = bool(extra_args.get("ignore_eos", False))
             do_sample = bool(extra_args.get("do_sample", False))
             text_temperature = float(extra_args.get("text_temperature", 0.3))
 
@@ -684,7 +685,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
                     max_length=max_think_tokens,
                     do_sample=do_sample,
                     temperature=text_temperature,
-                    end_token_id=self.new_token_ids["eos_token_id"],
+                    end_token_id=None if ignore_eos else self.new_token_ids["eos_token_id"],
                     **start_input,
                 )
                 # token_ids shape: (seq_len, batch=1)
@@ -711,6 +712,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
                 text_output = think_text
             else:
                 max_text_tokens = int(extra_args.get("max_think_tokens", 500))
+                ignore_eos = bool(extra_args.get("ignore_eos", False))
                 do_sample = bool(extra_args.get("do_sample", False))
                 text_temperature = float(extra_args.get("text_temperature", 0.3))
 
@@ -730,7 +732,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
                         max_length=max_text_tokens,
                         do_sample=do_sample,
                         temperature=text_temperature,
-                        end_token_id=self.new_token_ids["eos_token_id"],
+                        end_token_id=None if ignore_eos else self.new_token_ids["eos_token_id"],
                         **start_input,
                     )
                     decoded = self.tokenizer.decode(token_ids[:, 0].tolist())
