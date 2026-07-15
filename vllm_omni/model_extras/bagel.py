@@ -113,6 +113,7 @@ BAGEL_EXTRA_BODY_PARAMS = frozenset(
         "negative_prompt",
         "think",
         "max_think_tokens",
+        "ignore_eos",
         "do_sample",
         "text_temperature",
         "timestep_shift",
