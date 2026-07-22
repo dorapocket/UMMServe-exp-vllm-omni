@@ -206,19 +206,21 @@ class SdpaAttention(nn.Module):
 
         self.rotary_emb = RotaryEmbedding(config=config)
 
-        # Attention op via vllm_omni. Default SDPA scale (1/sqrt(head_dim)) matches
-        # the reference F.scaled_dot_product_attention (which passed no `scale`).
+        # vllm_omni native attention backend; mixed causal/full semantics are
+        # passed as spans to its piecewise FlashAttention path.
         self.attn = Attention(
             num_heads=self.num_heads,
             head_size=self.head_dim,
-            causal=False,
+            causal=True,
             softmax_scale=self.head_dim**-0.5,
             num_kv_heads=self.num_key_value_heads,
             prefix=f"diffusion_head.{layer_idx}.attn" if layer_idx is not None else "diffusion_head.attn",
         )
-        self.attn.attention = self.attn.sdpa_fallback
 
-    def forward(self, hidden_states, attention_mask=None, position_ids=None, position_embeddings=None):
+    def forward(
+        self, hidden_states, attention_mask=None, position_ids=None,
+        position_embeddings=None, full_attn_spans=None
+    ):
         bsz, q_len, _ = hidden_states.size()
         query_states = self.q_proj(hidden_states).view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
         key_states = self.k_proj(hidden_states).view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
@@ -246,7 +248,11 @@ class SdpaAttention(nn.Module):
             and attention_mask.dtype != query_states.dtype
         ):
             attention_mask = attention_mask.to(query_states.dtype)
-        attn_metadata = AttentionMetadata(attn_mask=attention_mask) if attention_mask is not None else None
+        attn_metadata = (
+            AttentionMetadata(attn_mask=attention_mask, full_attn_spans=full_attn_spans)
+            if attention_mask is not None or full_attn_spans is not None
+            else None
+        )
         attn_output = self.attn(query_states, key_states, value_states, attn_metadata)  # [B, S, H, D]
         attn_output = attn_output.reshape(bsz, q_len, -1).contiguous()
         return self.o_proj(attn_output)
@@ -269,7 +275,7 @@ class ModulatedAttentionBlock(nn.Module):
         )
 
     def forward(self, hidden_states, adaln_input, attention_mask=None, position_ids=None,
-                position_embeddings=None, modality_positions=None):
+                position_embeddings=None, modality_positions=None, full_attn_spans=None):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = \
             self.adaLN_modulation(adaln_input).chunk(6, dim=1)
 
@@ -296,6 +302,7 @@ class ModulatedAttentionBlock(nn.Module):
         hidden_states = self.self_attn(
             hidden_states=hidden_states, attention_mask=attention_mask,
             position_ids=position_ids, position_embeddings=position_embeddings,
+            full_attn_spans=full_attn_spans,
         )
         hidden_states = residual + gate_msa_new * hidden_states
 

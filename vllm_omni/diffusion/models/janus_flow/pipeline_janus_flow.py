@@ -30,6 +30,7 @@ from typing import Any, ClassVar
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from PIL import Image
 from transformers import AutoTokenizer, LlamaConfig
 from transformers.models.llama.modeling_llama import LlamaRMSNorm
@@ -334,6 +335,8 @@ class JanusFlowPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeline
             temperature=float(extra_args.get("temperature", 1.0)),
             top_p=float(extra_args.get("top_p", 0.95)),
             ignore_eos=bool(extra_args.get("ignore_eos", False)),
+            past_key_values=getattr(req.sampling_params, "past_key_values", None),
+            cfg_text_past_key_values=getattr(req.sampling_params, "cfg_text_past_key_values", None),
         )
 
     def _extract_input_images(self, first_prompt):
@@ -364,6 +367,7 @@ class JanusFlowPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeline
     def forward(self, req: DiffusionRequestBatch) -> list[DiffusionOutput]:
         outputs: list[DiffusionOutput | None] = [None] * req.num_reqs
         text_groups: dict[tuple[bool, float, float, bool], list[tuple[int, Any]]] = {}
+        image_groups: dict[tuple[tuple[int, int], int, float], list[tuple[int, Any]]] = {}
 
         for idx, request in enumerate(req.requests):
             single = DiffusionRequestBatch(requests=[request])
@@ -383,10 +387,16 @@ class JanusFlowPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeline
             elif input_images is not None:
                 raise ValueError("JanusFlow does not support img2img; use modalities=['text'] for understanding.")
             else:
-                outputs[idx] = self._forward_t2i(p)
+                key = (p.image_size, p.num_steps, p.cfg_weight)
+                image_groups.setdefault(key, []).append((idx, p))
 
         for jobs in text_groups.values():
             group_outputs = self._forward_text_batch([p for _, p in jobs])
+            for (idx, _), output in zip(jobs, group_outputs, strict=True):
+                outputs[idx] = output
+
+        for jobs in image_groups.values():
+            group_outputs = self._forward_t2i_batch([p for _, p in jobs])
             for (idx, _), output in zip(jobs, group_outputs, strict=True):
                 outputs[idx] = output
 
@@ -398,38 +408,253 @@ class JanusFlowPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeline
     # -----------------------------------------------------------------------
 
     def _forward_t2i(self, p) -> DiffusionOutput:
-        B = p.batch_size
+        return self._forward_t2i_batch([p])[0]
+
+    @staticmethod
+    def _stack_transferred_prefixes(params: list[Any], role: str = "primary"):
+        cache_attr = "past_key_values" if role == "primary" else f"{role}_past_key_values"
+        caches = [getattr(p, cache_attr, None) for p in params]
+        if not all(caches):
+            return None
+        lengths = torch.tensor(
+            [int(c.key_cache[0].shape[0]) for c in caches],
+            device=caches[0].key_cache[0].device,
+        )
+        max_len = int(lengths.max().item())
+        layers = []
+        for layer_idx in range(len(caches[0].key_cache)):
+            ks, vs = [], []
+            for cache, length in zip(caches, lengths.tolist(), strict=True):
+                k, v = cache.key_cache[layer_idx], cache.value_cache[layer_idx]
+                pad = max_len - length
+                if pad:
+                    # FlashAttention's cached-q varlen path assumes padding is
+                    # on the left, so keep the suffix as the final q_len keys.
+                    k = F.pad(k, (0, 0, 0, 0, pad, 0))
+                    v = F.pad(v, (0, 0, 0, 0, pad, 0))
+                ks.append(k)
+                vs.append(v)
+            layers.append((torch.stack(ks), torch.stack(vs)))
+        return tuple(layers), lengths, max_len
+
+    def _build_local_prefixes(self, params: list[Any], role: str = "primary"):
+        token_lists = []
+        for p in params:
+            token_lists.append(
+                [self.bos_id]
+                if role != "primary"
+                else list(self.tokenizer.encode(p.prompt))
+            )
+        lengths = torch.tensor([len(ids) for ids in token_lists], device=self.device)
+        max_len = int(lengths.max().item())
+        tokens = torch.full((len(params), max_len), self.pad_id, device=self.device, dtype=torch.long)
+        valid = torch.zeros_like(tokens, dtype=torch.bool)
+        for row, ids in enumerate(token_lists):
+            start = max_len - len(ids)
+            tokens[row, start:] = torch.tensor(ids, device=self.device)
+            valid[row, start:] = True
+        if role == "primary":
+            self._prefix_debug_tokens = tokens
+        idx = torch.arange(max_len, device=self.device)
+        allowed = (idx[None, :] <= idx[:, None])[None] & valid[:, None, :]
+        mask = torch.zeros((len(params), 1, max_len, max_len), device=self.device, dtype=torch.bfloat16)
+        mask.masked_fill_(~allowed[:, None], float("-inf"))
+        out = self.language_model(
+            inputs_embeds=self.language_model.get_input_embeddings()(tokens),
+            attention_mask=mask,
+            position_ids=idx[None].expand(len(params), -1),
+            use_cache=True,
+            compute_logits=False,
+        )
+        return out.past_key_values, lengths, max_len
+
+    @staticmethod
+    def _cached_suffix_mask(lengths: torch.Tensor, max_len: int, suffix_len: int, dtype: torch.dtype):
+        del dtype
+        prefix_valid = torch.arange(max_len, device=lengths.device)[None, :] >= (max_len - lengths[:, None])
+        suffix_valid = torch.ones((lengths.shape[0], suffix_len), device=lengths.device, dtype=torch.bool)
+        return torch.cat((prefix_valid, suffix_valid), dim=1)
+
+    def _predict_noise_from_prefix(self, z: torch.Tensor, t: float, bundle,
+                                   rope_offsets: torch.Tensor | None = None):
+        prefix_kv, lengths, max_len = bundle
+        batch = z.shape[0]
+        tt = torch.full((batch,), t, dtype=z.dtype, device=z.device)
+        x_emb, t_emb, hs = self.vision_gen_enc_model(z, tt)
+        z_emb = x_emb.view(batch, x_emb.shape[1], -1).permute(0, 2, 1)
+        z_emb = self.vision_gen_enc_aligner(z_emb)
+        suffix = torch.cat((t_emb.unsqueeze(1), z_emb), dim=1)
+        suffix_len = suffix.shape[1]
+        offsets = lengths if rope_offsets is None else rope_offsets
+        positions = offsets[:, None] + torch.arange(suffix_len, device=z.device)[None, :]
+        mask = self._cached_suffix_mask(lengths, max_len, suffix_len, z.dtype)
+        out = self.language_model(
+            inputs_embeds=suffix,
+            attention_mask=mask,
+            position_ids=positions,
+            past_key_values=prefix_kv,
+            use_cache=False,
+            compute_logits=False,
+        )
+        if os.environ.get("VLLM_OMNI_PREFIX_DEBUG") in {"local", "compare"} and not getattr(
+            self, "_prefix_debug_done", False
+        ):
+            prefix_tokens = self._prefix_debug_tokens
+            full_embeds = torch.cat((self.language_model.get_input_embeddings()(prefix_tokens), suffix), dim=1)
+            full_len = full_embeds.shape[1]
+            causal = torch.full((1, 1, full_len, full_len), float("-inf"),
+                                device=z.device, dtype=z.dtype)
+            causal = torch.triu(causal, diagonal=1)
+            full = self.language_model(
+                inputs_embeds=full_embeds,
+                attention_mask=causal,
+                position_ids=torch.arange(full_len, device=z.device)[None],
+                use_cache=False,
+                compute_logits=False,
+            ).hidden_states[:, -suffix_len:]
+            delta = (full - out.hidden_states).float().abs()
+            logger.warning("PREFIX DEBUG hidden equivalence max_abs=%.6f mean_abs=%.6f",
+                           delta.max().item(), delta.mean().item())
+            self._prefix_debug_done = True
+        hidden = out.hidden_states[:, -self.top_cfg.num_image_tokens :]
+        hidden = self.vision_gen_dec_aligner(self.vision_gen_dec_aligner_norm(hidden))
+        hidden = hidden.reshape(batch, self.t_grid, self.t_grid, 768).permute(0, 3, 1, 2)
+        return self.vision_gen_dec_model(hidden, hs, t_emb)
+
+    def _forward_t2i_batch_from_transferred_prefix(self, params: list[Any]) -> list[DiffusionOutput] | None:
+        cond = self._stack_transferred_prefixes(params)
+        if cond is None:
+            return None
+        first = params[0]
+        uncond = self._stack_transferred_prefixes(params, "cfg_text") if first.cfg_weight > 0 else None
+        if first.cfg_weight > 0 and uncond is None:
+            return None
+        prefix_debug = os.environ.get("VLLM_OMNI_PREFIX_DEBUG")
+        if prefix_debug in {"local", "compare"}:
+            local_cond = self._build_local_prefixes(params)
+            local_uncond = self._build_local_prefixes(params, "cfg_text") if first.cfg_weight > 0 else None
+            if prefix_debug == "local":
+                cond, uncond = local_cond, local_uncond
+                logger.warning("PREFIX DEBUG: using DiT-local prefix caches; not valid for performance measurement")
+            else:
+                cache_deltas = []
+                for (remote_k, remote_v), (local_k, local_v) in zip(cond[0], local_cond[0], strict=True):
+                    cache_deltas.extend(
+                        ((remote_k - local_k).float().abs().mean(), (remote_v - local_v).float().abs().mean())
+                    )
+                logger.warning(
+                    "PREFIX DEBUG transferred-vs-local cache mean_abs=%.6f max_layer_mean_abs=%.6f",
+                    torch.stack(cache_deltas).mean().item(),
+                    torch.stack(cache_deltas).max().item(),
+                )
+        z = torch.cat(
+            [
+                torch.randn(
+                    (1, self.top_cfg.latent_dim, self.top_cfg.latent_hw, self.top_cfg.latent_hw),
+                    dtype=torch.bfloat16,
+                    generator=torch.Generator(device="cpu").manual_seed(p.seed),
+                )
+                for p in params
+            ]
+        ).to(self.device)
+        dt = 1.0 / first.num_steps
+        for step in range(first.num_steps):
+            t = step / first.num_steps * 1000.0
+            positive = self._predict_noise_from_prefix(z, t, cond)
+            if uncond is not None:
+                # The reference masks the conditional text on the CFG-null
+                # branch but keeps the suffix at the conditional branch's
+                # absolute RoPE offset.  Its physical prefix remains BOS-only.
+                negative = self._predict_noise_from_prefix(z, t, uncond, cond[1])
+                velocity = first.cfg_weight * positive - (first.cfg_weight - 1.0) * negative
+            else:
+                velocity = positive
+            z = z + dt * velocity
+        vae = self._load_sdxl_vae()
+        image = vae.decode(z / self.top_cfg.sdxl_scaling_factor).sample
+        image = image.float().clip_(-1.0, 1.0) * 0.5 + 0.5
+        arrays = (image.permute(0, 2, 3, 1).cpu().numpy() * 255.0).astype(np.uint8)
+        logger.info("Transferred-prefix text-to-image generation: batch=%d prefix_lens=%s",
+                    len(params), cond[1].tolist())
+        return [DiffusionOutput(output=Image.fromarray(item), custom_output={}) for item in arrays]
+
+    def _build_t2i_batch_mask(
+        self,
+        text_valid: torch.Tensor,
+        bos_positions: list[int],
+        *,
+        uncond: bool,
+    ) -> torch.Tensor:
+        """Causal mask for left-padded prompts followed by t/image tokens."""
+        batch, text_len = text_valid.shape
+        seq_len = text_len + self.top_cfg.n_lat
+        key_valid = torch.cat(
+            (
+                torch.zeros_like(text_valid) if uncond else text_valid,
+                torch.ones((batch, self.top_cfg.n_lat), device=self.device, dtype=torch.bool),
+            ),
+            dim=1,
+        )
+        if uncond:
+            rows = torch.arange(batch, device=self.device)
+            key_valid[rows, torch.tensor(bos_positions, device=self.device)] = True
+        return key_valid
+
+    def _forward_t2i_batch(self, params: list[Any]) -> list[DiffusionOutput]:
+        """Batch independent T2I requests with per-request prompts and RNG."""
+        if not params:
+            return []
+        transferred = self._forward_t2i_batch_from_transferred_prefix(params)
+        if transferred is not None:
+            return transferred
+        first = params[0]
+        B = len(params)
         top = self.top_cfg
 
         # deepseek_old template with EMPTY system prompt for generation; the
         # tokenizer auto-prepends BOS; the trailing gen tag is embedded and
         # then dropped via [:, :-1] (its slot is taken by t_emb).
-        prompt_str = f"User: {p.prompt}\n\nAssistant:" + IMAGE_GEN_TAG
-        input_ids = torch.LongTensor(self.tokenizer.encode(prompt_str)).to(self.device)
-
-        # Cond + uncond prefix embeddings (CFG via prompt masking)
-        tokens = input_ids.unsqueeze(0).repeat(2 * B, 1)  # [2B, L+1]
-        tokens[B:, 1:] = self.pad_id  # uncond: keep only BOS, pad the rest
-        inputs_embeds = self.language_model.get_input_embeddings()(tokens)
-        inputs_embeds = inputs_embeds[:, :-1, :]  # DROP last (<bog>); replaced by t_emb
-        L = inputs_embeds.shape[1]  # text_len_eff (prompt_len - 1)
-
-        # Additive 4-D causal masks (native backbone consumes an explicit mask,
-        # not HF's 2-D-mask expansion). Full sequence = text_eff + t_emb + 576.
-        seq_len = L + top.n_lat
-        mask_cond = self._build_causal_mask(L, seq_len, B, uncond=False)
-        mask_uncond = self._build_causal_mask(L, seq_len, B, uncond=True)
+        token_lists = []
+        for p in params:
+            prompt_str = f"User: {p.prompt}\n\nAssistant:" + IMAGE_GEN_TAG
+            token_lists.append(self.tokenizer.encode(prompt_str)[:-1])
+        L = max(map(len, token_lists))
+        cond_tokens = torch.full((B, L), self.pad_id, device=self.device, dtype=torch.long)
+        uncond_tokens = torch.full_like(cond_tokens, self.pad_id)
+        text_valid = torch.zeros((B, L), device=self.device, dtype=torch.bool)
+        bos_positions: list[int] = []
+        for row, ids in enumerate(token_lists):
+            start = L - len(ids)
+            bos_positions.append(start)
+            values = torch.tensor(ids, device=self.device, dtype=torch.long)
+            cond_tokens[row, start:] = values
+            uncond_tokens[row, start] = values[0]
+            text_valid[row, start:] = True
+        embed = self.language_model.get_input_embeddings()
+        inputs_embeds = torch.cat((embed(cond_tokens), embed(uncond_tokens)), dim=0)
+        mask_cond = self._build_t2i_batch_mask(text_valid, bos_positions, uncond=False)
+        mask_uncond = self._build_t2i_batch_mask(text_valid, bos_positions, uncond=True)
 
         # Init latent + schedule. Reference parity: torch.manual_seed + CPU
-        # randn (generatorless), then move to device.
-        torch.manual_seed(p.seed)
-        z = torch.randn((B, top.latent_dim, top.latent_hw, top.latent_hw), dtype=torch.bfloat16).to(self.device)
-        dt = 1.0 / p.num_steps
-        do_true_cfg = p.cfg_weight > 0
+        # randn, then move to device.  A private CPU generator preserves the
+        # single-request seed contract for every member of the request batch.
+        z = torch.cat(
+            [
+                torch.randn(
+                    (1, top.latent_dim, top.latent_hw, top.latent_hw),
+                    dtype=torch.bfloat16,
+                    generator=torch.Generator(device="cpu").manual_seed(p.seed),
+                )
+                for p in params
+            ],
+            dim=0,
+        ).to(self.device)
+        dt = 1.0 / first.num_steps
+        do_true_cfg = first.cfg_weight > 0
 
         # Euler ODE (full re-forward each step; no cross-step KV caching)
-        for step in range(p.num_steps):
-            t_scalar = step / p.num_steps * 1000.0  # ASCENDING 0 -> <1000
+        for step in range(first.num_steps):
+            t_scalar = step / first.num_steps * 1000.0  # ASCENDING 0 -> <1000
             cond_kwargs = dict(
                 inputs_embeds=inputs_embeds[:B],
                 attention_mask=mask_cond,
@@ -444,7 +669,7 @@ class JanusFlowPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeline
             )
             v = self.predict_noise_maybe_with_cfg(
                 do_true_cfg=do_true_cfg,
-                true_cfg_scale=p.cfg_weight,
+                true_cfg_scale=first.cfg_weight,
                 positive_kwargs=cond_kwargs,
                 negative_kwargs=uncond_kwargs,
                 cfg_normalize=False,
@@ -458,7 +683,8 @@ class JanusFlowPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeline
 
         arr = (img.permute(0, 2, 3, 1).cpu().numpy() * 255.0).astype(np.uint8)
         images = [Image.fromarray(a) for a in arr]
-        return DiffusionOutput(output=images[0] if images else None, custom_output={})
+        logger.info("Batched text-to-image generation: batch=%d", B)
+        return [DiffusionOutput(output=image, custom_output={}) for image in images]
 
     def _build_causal_mask(self, text_len_eff: int, seq_len: int, batch: int, uncond: bool) -> torch.Tensor:
         """Additive (batch, 1, S, S) causal mask reproducing the reference 2-D

@@ -223,24 +223,24 @@ class ShowO2Attention(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
 
-        # vllm_omni attention op. Forced to SDPA so the 4-D additive omni mask
-        # (float, 0 / -inf) is honored; GQA handled by SDPA enable_gqa via the
-        # real num_kv_heads.
+        # vllm_omni native backend. Mixed causal/image-bidirectional attention
+        # is expressed through full-attention spans so FlashAttention remains
+        # on the performance path.
         self.attn = Attention(
             num_heads=self.num_heads,
             head_size=self.head_dim,
-            causal=False,
+            causal=True,
             softmax_scale=self.scaling,
             num_kv_heads=self.num_kv_heads,
             prefix=f"{prefix}.attn",
         )
-        self.attn.attention = self.attn.sdpa_fallback
 
     def forward(
         self,
         hidden_states,
         position_embeddings,
         attention_mask,
+        full_attn_spans=None,
         past_key_value: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
     ):
@@ -268,7 +268,11 @@ class ShowO2Attention(nn.Module):
 
         if attention_mask is not None and attention_mask.is_floating_point() and attention_mask.dtype != q.dtype:
             attention_mask = attention_mask.to(q.dtype)
-        attn_metadata = AttentionMetadata(attn_mask=attention_mask) if attention_mask is not None else None
+        attn_metadata = (
+            AttentionMetadata(attn_mask=attention_mask, full_attn_spans=full_attn_spans)
+            if attention_mask is not None or full_attn_spans is not None
+            else None
+        )
         attn_output = self.attn(q, k, v, attn_metadata)  # [B, S, H, D]
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
@@ -299,6 +303,7 @@ class ShowO2DecoderLayer(nn.Module):
         hidden_states,
         position_embeddings,
         attention_mask,
+        full_attn_spans=None,
         past_key_value: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
     ):
@@ -308,6 +313,7 @@ class ShowO2DecoderLayer(nn.Module):
             hidden_states,
             position_embeddings,
             attention_mask,
+            full_attn_spans=full_attn_spans,
             past_key_value=past_key_value,
             use_cache=use_cache,
         )
@@ -345,6 +351,7 @@ class ShowO2Model(nn.Module):
         position_ids=None,
         inputs_embeds=None,
         output_hidden_states: bool = False,
+        full_attn_spans=None,
         past_key_values: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None,
         use_cache: bool = False,
     ) -> ShowO2ModelOutput:
@@ -369,6 +376,7 @@ class ShowO2Model(nn.Module):
                 hidden_states,
                 position_embeddings,
                 attention_mask,
+                full_attn_spans=full_attn_spans,
                 past_key_value=layer_past,
                 use_cache=use_cache,
             )
@@ -413,6 +421,7 @@ class Qwen2ForCausalLM(nn.Module):
         inputs_embeds=None,
         output_hidden_states: bool = False,
         compute_logits: bool = True,
+        full_attn_spans=None,
         past_key_values: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None,
         use_cache: bool = False,
     ) -> dict:
@@ -422,6 +431,7 @@ class Qwen2ForCausalLM(nn.Module):
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
             output_hidden_states=output_hidden_states,
+            full_attn_spans=full_attn_spans,
             past_key_values=past_key_values,
             use_cache=use_cache,
         )

@@ -105,15 +105,16 @@ class _BaseScheduler(SchedulerInterface):
 
         # Second, schedule WAITING requests while capacity remains.
         while self._waiting and len(self._running) < self.max_num_running_reqs:
-            request_id = self._waiting[0]
+            waiting_index = self._next_waiting_index()
+            if waiting_index is None:
+                break
+            request_id = self._waiting[waiting_index]
             state = self._request_states.get(request_id)
             if state is None:
-                self._waiting.popleft()
+                del self._waiting[waiting_index]
                 continue
-            if not self._can_schedule_waiting(state):
-                break
 
-            self._waiting.popleft()
+            del self._waiting[waiting_index]
             was_new_request = state.status == DiffusionRequestStatus.WAITING
             if not self._running:
                 self._running_sampling_params_key = state.sampling_params_key
@@ -154,6 +155,18 @@ class _BaseScheduler(SchedulerInterface):
         self._step_id += 1
         self._finished_req_ids.clear()
         return scheduler_output
+
+    def _next_waiting_index(self) -> int | None:
+        """Return the next schedulable waiting entry.
+
+        The base/step scheduler preserves strict FIFO. Request-level schedulers
+        may override this hook to coalesce compatible requests without changing
+        the iterative step scheduler's ordering contract.
+        """
+        if not self._waiting:
+            return None
+        state = self._request_states.get(self._waiting[0])
+        return 0 if state is None or self._can_schedule_waiting(state) else None
 
     def has_requests(self) -> bool:
         return bool(self._waiting or self._running)

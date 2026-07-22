@@ -44,6 +44,7 @@ from PIL import Image
 from transformers import AutoTokenizer
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
@@ -58,6 +59,7 @@ from .diffusion_head import (
     ModulatedAttentionBlock,
     RMSNorm,
     TimestepEmbedder,
+    apply_rotary_pos_emb,
 )
 from .show_o2_transformer import Qwen2ForCausalLM, ShowO2Qwen2Config
 from .schedule import build_omni_attn_mask, build_timesteps
@@ -447,9 +449,14 @@ class ShowO2Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelinePro
         time_embeds_proj = self.time_embed_proj(time_embeds)  # (B, 1536) sequence slot
 
         input_embeds = self._build_input_embeds(text_tokens, image_embeds, time_embeds_proj, modality_positions)
+        full_attn_spans = [
+            [(int(offset), int(offset + length)) for offset, length in modality_batch if int(length) > 0]
+            for modality_batch in modality_positions
+        ]
         out = self.showo(
             inputs_embeds=input_embeds,
             attention_mask=omni_mask.to(dtype),
+            full_attn_spans=full_attn_spans,
             output_hidden_states=True,
             compute_logits=False,
         )
@@ -464,6 +471,7 @@ class ShowO2Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelinePro
                 attention_mask=omni_mask.to(last_hidden.dtype),
                 position_ids=position_ids,
                 modality_positions=modality_positions,
+                full_attn_spans=full_attn_spans,
             )[0]
         v_pred = self.diffusion_head_b(last_hidden, time_embeds, modality_positions)  # (B, S, p*p*c)
 
@@ -524,6 +532,10 @@ class ShowO2Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelinePro
             temperature=float(extra_args.get("temperature", 1.0)),
             top_k=int(extra_args.get("top_k", 1)),
             ignore_eos=bool(extra_args.get("ignore_eos", False)),
+            past_key_values=getattr(req.sampling_params, "past_key_values", None),
+            kv_aux_tensors=getattr(req.sampling_params, "kv_aux_tensors", None),
+            cfg_text_past_key_values=getattr(req.sampling_params, "cfg_text_past_key_values", None),
+            cfg_text_kv_aux_tensors=getattr(req.sampling_params, "cfg_text_kv_aux_tensors", None),
         )
 
     def _extract_input_images(self, first_prompt):
@@ -578,7 +590,11 @@ class ShowO2Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelinePro
                     "Show-o2 has no image-editing (img2img) path; ignoring the provided image and "
                     "running text-to-image. Pass modalities=['text'] for image understanding."
                 )
-            image_key = (p.resolution, p.num_steps, p.guidance_scale, p.time_shifting_factor)
+            if p.past_key_values is not None:
+                prefix_len = int(p.past_key_values.key_cache[0].shape[0])
+            else:
+                prefix_len = len(self.tokenizer(p.prompt, add_special_tokens=False)["input_ids"])
+            image_key = (p.resolution, p.num_steps, p.guidance_scale, p.time_shifting_factor, prefix_len)
             image_groups.setdefault(image_key, []).append((idx, p))
 
         for jobs in text_groups.values():
@@ -601,10 +617,247 @@ class ShowO2Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelinePro
     def _forward_t2i(self, p) -> DiffusionOutput:
         return self._forward_t2i_batch([p])[0]
 
+    @staticmethod
+    def _stack_transferred_prefixes(params: list[Any], role: str = "primary"):
+        cache_attr = "past_key_values" if role == "primary" else f"{role}_past_key_values"
+        aux_attr = "kv_aux_tensors" if role == "primary" else f"{role}_kv_aux_tensors"
+        caches = [getattr(p, cache_attr, None) for p in params]
+        aux = [getattr(p, aux_attr, None) or {} for p in params]
+        if not all(caches) or not all("prefix_hidden_states" in item for item in aux):
+            return None
+        lengths = torch.tensor(
+            [int(c.key_cache[0].shape[0]) for c in caches],
+            device=caches[0].key_cache[0].device,
+        )
+        max_len = int(lengths.max().item())
+        layers = []
+        for layer_idx in range(len(caches[0].key_cache)):
+            ks, vs = [], []
+            for cache, length in zip(caches, lengths.tolist(), strict=True):
+                k, v = cache.key_cache[layer_idx], cache.value_cache[layer_idx]
+                pad = max_len - length
+                if pad:
+                    k = F.pad(k, (0, 0, 0, 0, 0, pad))
+                    v = F.pad(v, (0, 0, 0, 0, 0, pad))
+                ks.append(k)
+                vs.append(v)
+            layers.append((torch.stack(ks), torch.stack(vs)))  # B,L,Hkv,D
+        hidden_size = aux[0]["prefix_hidden_states"].shape[-1]
+        hidden = torch.zeros(
+            (len(params), max_len, hidden_size),
+            device=layers[0][0].device,
+            dtype=aux[0]["prefix_hidden_states"].dtype,
+        )
+        for row, (item, length) in enumerate(zip(aux, lengths.tolist(), strict=True)):
+            hidden[row, :length].copy_(item["prefix_hidden_states"][:length])
+        return tuple(layers), hidden, lengths, max_len
+
+    @staticmethod
+    def _prefix_key_mask(lengths: torch.Tensor, max_len: int, query_len: int, dtype: torch.dtype):
+        batch = lengths.shape[0]
+        valid_prefix = torch.arange(max_len, device=lengths.device)[None, :] < lengths[:, None]
+        valid = torch.cat(
+            (valid_prefix, torch.ones((batch, query_len), device=lengths.device, dtype=torch.bool)),
+            dim=1,
+        )
+        mask = torch.zeros((batch, 1, query_len, max_len + query_len), device=lengths.device, dtype=dtype)
+        return mask.masked_fill(~valid[:, None, None, :], torch.finfo(dtype).min)
+
+    @staticmethod
+    def _head_qkv(attn, hidden: torch.Tensor, position_ids: torch.Tensor):
+        batch, length, _ = hidden.shape
+        q = attn.q_proj(hidden).view(batch, length, attn.num_heads, attn.head_dim).transpose(1, 2)
+        k = attn.k_proj(hidden).view(batch, length, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
+        v = attn.v_proj(hidden).view(batch, length, attn.num_key_value_heads, attn.head_dim).transpose(1, 2)
+        if attn.qk_norm:
+            q, k = attn.q_norm(q), attn.k_norm(k)
+        cos, sin = attn.rotary_emb(v, position_ids)
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        return q, k, v
+
+    def _build_head_prefix_cache(self, prefix_hidden: torch.Tensor, lengths: torch.Tensor, max_len: int):
+        hidden = self.diff_proj(prefix_hidden)
+        positions = torch.arange(max_len, device=hidden.device).unsqueeze(0).expand(hidden.shape[0], -1)
+        caches = []
+        for block in self.diffusion_head_a:
+            residual = hidden
+            normalized = block.input_layernorm(hidden)
+            q, k, v = self._head_qkv(block.self_attn, normalized, positions)
+            caches.append((k.detach(), v.detach()))
+            out = block.self_attn.attn(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), None
+            )
+            out = block.self_attn.o_proj(out.reshape(hidden.shape[0], max_len, -1))
+            hidden = residual + out
+            hidden = hidden + block.mlp(block.post_attention_layernorm(hidden))
+        return tuple(caches)
+
+    def _build_local_prefix(self, params: list[Any], role: str = "primary"):
+        token_lists = []
+        for p in params:
+            if role == "primary":
+                token_lists.append(self.tokenizer(p.prompt, add_special_tokens=False)["input_ids"])
+            else:
+                token_lists.append([self.bos_id, self.boi_id])
+        lengths = torch.tensor([len(ids) for ids in token_lists], device=self.device)
+        if not torch.all(lengths == lengths[0]):
+            raise ValueError("Show-o2 local-prefix debug requires homogeneous prefix lengths")
+        tokens = torch.tensor(token_lists, device=self.device, dtype=torch.long)
+        out = self.showo(
+            input_ids=tokens,
+            attention_mask=None,
+            output_hidden_states=True,
+            compute_logits=False,
+            use_cache=True,
+        )
+        return out["past_key_values"], out["hidden_states"][-1], lengths, int(lengths[0])
+
+    @staticmethod
+    def _log_prefix_numeric_delta(remote, local, role: str) -> None:
+        rows = []
+        for layer_idx, ((remote_k, remote_v), (local_k, local_v)) in enumerate(
+            zip(remote[0], local[0], strict=True)
+        ):
+            for kind, actual, expected in (("k", remote_k, local_k), ("v", remote_v, local_v)):
+                a, b = actual.float(), expected.float()
+                diff = a - b
+                rmse = diff.square().mean().sqrt()
+                denom = b.square().mean().sqrt().clamp_min(1e-12)
+                cosine = F.cosine_similarity(a.flatten(), b.flatten(), dim=0)
+                rows.append({
+                    "layer": layer_idx, "kind": kind,
+                    "mae": diff.abs().mean().item(),
+                    "nrmse": (rmse / denom).item(),
+                    "cosine": cosine.item(),
+                    "remote_mean": a.mean().item(), "remote_std": a.std().item(),
+                    "local_mean": b.mean().item(), "local_std": b.std().item(),
+                })
+        hidden_a, hidden_b = remote[1].float(), local[1].float()
+        hidden_diff = hidden_a - hidden_b
+        hidden_nrmse = hidden_diff.square().mean().sqrt() / hidden_b.square().mean().sqrt().clamp_min(1e-12)
+        summary = {
+            "role": role,
+            "layers": len(remote[0]),
+            "kv_mae_mean": float(np.mean([row["mae"] for row in rows])),
+            "kv_nrmse_mean": float(np.mean([row["nrmse"] for row in rows])),
+            "kv_nrmse_max": max(row["nrmse"] for row in rows),
+            "kv_cosine_min": min(row["cosine"] for row in rows),
+            "worst": max(rows, key=lambda row: row["nrmse"]),
+            "hidden_mae": hidden_diff.abs().mean().item(),
+            "hidden_nrmse": hidden_nrmse.item(),
+            "hidden_cosine": F.cosine_similarity(hidden_a.flatten(), hidden_b.flatten(), dim=0).item(),
+            "hidden_remote_std": hidden_a.std().item(),
+            "hidden_local_std": hidden_b.std().item(),
+        }
+        logger.warning("SHOW PREFIX NUMERIC DELTA %s", json.dumps(summary, sort_keys=True))
+
+    def _predict_noise_from_prefix(self, x_t: torch.Tensor, t: float, bundle):
+        prefix_kv, prefix_hidden, lengths, max_len, head_prefix = bundle
+        dtype = self.dtype
+        x_t = x_t.to(dtype)
+        image_embeds, h_, w_ = self._dual_path_encode(x_t)
+        batch = x_t.shape[0]
+        t_vec = torch.full((batch,), float(t), device=x_t.device, dtype=torch.float32)
+        time_embeds = self.time_embed(t_vec, dtype)
+        suffix = torch.cat((self.time_embed_proj(time_embeds).unsqueeze(1), image_embeds), dim=1)
+        n_tokens = suffix.shape[1]
+        positions = lengths[:, None] + torch.arange(n_tokens, device=x_t.device)[None, :]
+        mask = self._prefix_key_mask(lengths, max_len, n_tokens, dtype)
+        full_attn_spans = [[(max_len, max_len + n_tokens)] for _ in range(batch)]
+        out = self.showo(
+            inputs_embeds=suffix,
+            attention_mask=mask,
+            full_attn_spans=full_attn_spans,
+            position_ids=positions,
+            past_key_values=prefix_kv,
+            output_hidden_states=True,
+            compute_logits=False,
+            use_cache=False,
+        )
+        hidden = self.diff_proj(out["hidden_states"][-1])
+        head_mask = self._prefix_key_mask(lengths, max_len, n_tokens, hidden.dtype)
+        for layer_idx, block in enumerate(self.diffusion_head_a):
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = \
+                block.adaLN_modulation(time_embeds).chunk(6, dim=1)
+            residual = hidden
+            normalized = block.input_layernorm(hidden) * (1 + scale_msa[:, None]) + shift_msa[:, None]
+            q, k, v = self._head_qkv(block.self_attn, normalized, positions)
+            pk, pv = head_prefix[layer_idx]
+            k_all, v_all = torch.cat((pk, k), dim=2), torch.cat((pv, v), dim=2)
+            attn = block.self_attn.attn(
+                q.transpose(1, 2),
+                k_all.transpose(1, 2),
+                v_all.transpose(1, 2),
+                AttentionMetadata(attn_mask=head_mask, full_attn_spans=full_attn_spans),
+            )
+            attn = block.self_attn.o_proj(attn.reshape(batch, n_tokens, -1))
+            hidden = residual + gate_msa[:, None] * attn
+            residual = hidden
+            normalized = block.post_attention_layernorm(hidden) * (1 + scale_mlp[:, None]) + shift_mlp[:, None]
+            hidden = residual + gate_mlp[:, None] * block.mlp(normalized)
+        final = self.diffusion_head_b
+        shift, scale = final.adaLN_modulation(time_embeds).chunk(2, dim=1)
+        velocity = final.linear(final.norm_final(hidden) * (1 + scale[:, None]) + shift[:, None])[:, 1:]
+        return self._unpatchify(velocity, h_, w_)
+
+    def _forward_t2i_batch_from_transferred_prefix(self, params: list[Any]) -> list[DiffusionOutput] | None:
+        cond = self._stack_transferred_prefixes(params)
+        if cond is None:
+            return None
+        first = params[0]
+        uncond = self._stack_transferred_prefixes(params, "cfg_text") if first.guidance_scale > 0 else None
+        if first.guidance_scale > 0 and uncond is None:
+            return None
+        prefix_debug = os.environ.get("VLLM_OMNI_SHOW_PREFIX_DEBUG")
+        if prefix_debug in {"local", "compare"}:
+            local_cond = self._build_local_prefix(params)
+            local_uncond = self._build_local_prefix(params, "cfg_text") if first.guidance_scale > 0 else None
+            self._log_prefix_numeric_delta(cond, local_cond, "primary")
+            if uncond is not None and local_uncond is not None:
+                self._log_prefix_numeric_delta(uncond, local_uncond, "cfg_text")
+        if prefix_debug == "local":
+            cond, uncond = local_cond, local_uncond
+            logger.warning("SHOW PREFIX DEBUG: using DiT-local prefix; not valid for performance")
+        cond = (*cond, self._build_head_prefix_cache(cond[1], cond[2], cond[3]))
+        if uncond is not None:
+            uncond = (*uncond, self._build_head_prefix_cache(uncond[1], uncond[2], uncond[3]))
+        x = torch.cat(
+            [
+                torch.randn(
+                    (1, self.config.image_latent_dim, p.grid * self.config.patch_size,
+                     p.grid * self.config.patch_size),
+                    generator=torch.Generator(self.device).manual_seed(p.seed),
+                    device=self.device,
+                    dtype=self.dtype,
+                )
+                for p in params
+            ]
+        ).float()
+        ts = build_timesteps(first.num_steps, first.time_shifting_factor, device=self.device, dtype=torch.float32)
+        for i in range(first.num_steps - 1):
+            t, dt = float(ts[i]), (ts[i + 1] - ts[i]).item()
+            positive = self._predict_noise_from_prefix(x, t, cond)
+            if uncond is not None:
+                negative = self._predict_noise_from_prefix(x, t, uncond)
+                velocity = negative + first.guidance_scale * (positive - negative)
+            else:
+                velocity = positive
+            x = x + velocity.float() * dt
+        images = self._decode_latents_batch(x.to(self.dtype))
+        logger.info(
+            "Transferred-prefix text-to-image generation: batch=%d prefix_lens=%s",
+            len(params),
+            cond[2].tolist(),
+        )
+        return [DiffusionOutput(output=image, custom_output={}) for image in images]
+
     def _forward_t2i_batch(self, params: list[Any]) -> list[DiffusionOutput]:
         """Execute one model batch for requests with identical quality knobs."""
         if not params:
             return []
+        transferred = self._forward_t2i_batch_from_transferred_prefix(params)
+        if transferred is not None:
+            return transferred
         device = self.device
         dtype = self.dtype
         cfg = self.config

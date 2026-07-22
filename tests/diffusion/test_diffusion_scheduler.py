@@ -21,7 +21,7 @@ from vllm_omni.diffusion.sched import (
     StepScheduler,
 )
 from vllm_omni.diffusion.sched.interface import CachedRequestData, NewRequestData
-from vllm_omni.diffusion.worker.utils import RunnerOutput
+from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -401,7 +401,7 @@ class TestRequestScheduler:
         assert first.num_running_reqs == 2
         assert first.num_waiting_reqs == 0
 
-    def test_incompatible_waiting_head_blocks_later_compatible_request(self) -> None:
+    def test_incompatible_waiting_head_does_not_fragment_compatible_batch(self) -> None:
         scheduler = RequestScheduler()
         scheduler.initialize(SimpleNamespace(max_num_seqs=3))
 
@@ -413,15 +413,21 @@ class TestRequestScheduler:
                 request_id="b",
             )
         )
-        scheduler.add_request(_make_request("c"))
+        req_id_c = scheduler.add_request(_make_request("c"))
 
         first = scheduler.schedule()
 
-        assert _new_ids(first) == [req_id_a]
-        assert first.num_running_reqs == 1
-        assert first.num_waiting_reqs == 2
+        assert _new_ids(first) == [req_id_a, req_id_c]
+        assert first.num_running_reqs == 2
+        assert first.num_waiting_reqs == 1
 
-        scheduler.update_from_output(first, _make_request_output(req_id_a))
+        scheduler.update_from_output(
+            first,
+            BatchRunnerOutput.from_list([
+                RunnerOutput(request_id=req_id_a, finished=True, result=DiffusionOutput(output="a")),
+                RunnerOutput(request_id=req_id_c, finished=True, result=DiffusionOutput(output="c")),
+            ]),
+        )
         second = scheduler.schedule()
 
         assert _new_ids(second) == [req_id_b]

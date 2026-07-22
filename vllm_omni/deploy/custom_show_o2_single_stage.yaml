@@ -1,0 +1,9 @@
+pipeline: custom_show_o2_single_stage
+async_chunk: false
+stages:
+  - stage_id: 0
+    devices: "0"
+    max_num_seqs: 96
+    max_num_batched_tokens: 32768
+    enforce_eager: true
+    trust_remote_code: true

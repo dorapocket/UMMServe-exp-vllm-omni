@@ -39,6 +39,14 @@ from vllm_omni.model_executor.models.bagel.pipeline import (
     BAGEL_SINGLE_STAGE_PIPELINE,
     BAGEL_THINK_PIPELINE,
 )
+from vllm_omni.model_executor.models.janus_flow.pipeline import (
+    JANUS_FLOW_PIPELINE,
+    JANUS_FLOW_SINGLE_STAGE_PIPELINE,
+)
+from vllm_omni.model_executor.models.show_o2.pipeline import (
+    SHOW_O2_PIPELINE,
+    SHOW_O2_SINGLE_STAGE_PIPELINE,
+)
 from vllm_omni.model_executor.models.cosyvoice3.pipeline import COSYVOICE3_PIPELINE
 from vllm_omni.model_executor.models.covo_audio.pipeline import COVO_AUDIO_PIPELINE
 from vllm_omni.model_executor.models.dreamzero.pipeline import DREAMZERO_PIPELINE
@@ -98,6 +106,10 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "bagel": BAGEL_PIPELINE,
     "bagel_think": BAGEL_THINK_PIPELINE,
     "bagel_single_stage": BAGEL_SINGLE_STAGE_PIPELINE,
+    "custom_show_o2": SHOW_O2_PIPELINE,
+    "custom_show_o2_single_stage": SHOW_O2_SINGLE_STAGE_PIPELINE,
+    "janus_flow": JANUS_FLOW_PIPELINE,
+    "janus_flow_single_stage": JANUS_FLOW_SINGLE_STAGE_PIPELINE,
     "lance": LANCE_PIPELINE,
     "dreamzero": DREAMZERO_PIPELINE,
     "Gr00tN1d7": GR00T_N1D7_PIPELINE,

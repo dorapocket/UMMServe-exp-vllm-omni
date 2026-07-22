@@ -60,7 +60,7 @@ class OmniInputPreprocessor(InputPreprocessor):
             additional_information = parsed_content.get("additional_information")
             if additional_information is not None:
                 inputs["additional_information"] = additional_information
-        elif "mm_processor_kwargs" in parsed_content:
+        elif "mm_processor_kwargs" in parsed_content and self.renderer.mm_processor is not None:
             # Presence — not truthiness. An explicitly-set empty dict still
             # signals "route through the multimodal processor" (needed for
             # AR-based image-gen where the HF processor supplies its own
@@ -73,6 +73,10 @@ class OmniInputPreprocessor(InputPreprocessor):
                 mm_uuids=effective_mm_uuids,
             )
         else:
+            # A staged image-generation request may carry height/width as
+            # mm_processor_kwargs even though its AR prefix stage is a plain
+            # causal LM.  In that case the downstream diffusion stage consumes
+            # the geometry; the AR stage must only tokenize the prefix.
             prompt_token_ids = self._tokenize_prompt(
                 prompt_text,
                 tokenization_kwargs=tokenization_kwargs,

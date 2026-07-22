@@ -8,7 +8,7 @@ import struct
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import torch
@@ -143,6 +143,11 @@ class KVCacheTransferData:
     layer_blocks: dict[str, Any]
     block_ids: list[int]
     metadata: dict[str, Any]
+    # Model-specific, request-scoped tensors that must follow the same native
+    # connector path as KV (for example the final prefix hidden state consumed
+    # by a downstream diffusion head).  These are not KV layers and therefore
+    # must never affect TP slicing or the layer count.
+    aux_tensors: dict[str, torch.Tensor] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
@@ -182,6 +187,26 @@ class KVCacheTransferData:
                 )
                 chunks.append(t.view(torch.uint8).numpy().tobytes() if cpu else t.view(torch.uint8).flatten())
                 data_offset += nbytes
+
+        for aux_name, tensor in self.aux_tensors.items():
+            t = tensor.detach().contiguous()
+            if cpu:
+                t = t.cpu()
+            elif device is None and getattr(t.device, "type", "cpu") != "cpu":
+                device = t.device
+            nbytes = t.numel() * t.element_size()
+            tensors_desc.append(
+                {
+                    "n": f"aux_tensor_{aux_name}",
+                    "a": aux_name,
+                    "d": str(t.dtype).removeprefix("torch."),
+                    "s": list(t.shape),
+                    "o": data_offset,
+                    "b": nbytes,
+                }
+            )
+            chunks.append(t.view(torch.uint8).numpy().tobytes() if cpu else t.view(torch.uint8).flatten())
+            data_offset += nbytes
 
         return tensors_desc, chunks, data_offset, device
 
@@ -287,6 +312,7 @@ class KVCacheTransferData:
         num_layers = header["nl"]
         key_cache: list[torch.Tensor | None] = [None] * num_layers
         value_cache: list[torch.Tensor | None] = [None] * num_layers
+        aux_tensors: dict[str, torch.Tensor] = {}
 
         for info in header["td"]:
             if info.get("x"):
@@ -294,6 +320,9 @@ class KVCacheTransferData:
             name: str = info["n"]
             torch_dtype = KVCacheTransferData._resolve_torch_dtype(info["d"])
             t = get_tensor(info).view(torch_dtype).reshape(info["s"])
+            if "a" in info:
+                aux_tensors[str(info["a"])] = t
+                continue
             layer_idx = KVCacheTransferData._resolve_layer_idx(info, num_layers)
             if name.startswith("key_cache_"):
                 key_cache[layer_idx] = t
@@ -303,6 +332,7 @@ class KVCacheTransferData:
         return {
             "request_id": header["rid"],
             "layer_blocks": {"key_cache": key_cache, "value_cache": value_cache},
+            "aux_tensors": aux_tensors,
             "block_ids": header["bids"],
             "metadata": header["meta"],
         }
@@ -1043,6 +1073,10 @@ class OmniKVTransferManager:
         if not any(k is not None for k in key_cache):
             return None
 
+        metadata = dict(custom_metadata or {})
+        aux_tensors = metadata.pop("aux_tensors", {})
+        if not isinstance(aux_tensors, dict):
+            raise TypeError("custom_metadata.aux_tensors must be a tensor mapping")
         return KVCacheTransferData(
             request_id=req_id,
             layer_blocks={"key_cache": key_cache, "value_cache": value_cache},
@@ -1052,8 +1086,9 @@ class OmniKVTransferManager:
                 "num_layers": num_layers,
                 "dtype": str(cache_dtype),
                 "seq_len": seq_len,
-                **(custom_metadata or {}),
+                **metadata,
             },
+            aux_tensors=aux_tensors,
         )
 
     def _transfer_kv_cache(self, kv_data: KVCacheTransferData, transfer_req_id: str) -> None:
@@ -1323,6 +1358,9 @@ class OmniKVTransferManager:
             for tensor in cache_list:
                 if isinstance(tensor, torch.Tensor) and tensor.device.type != "cpu":
                     tensor.record_stream(current_stream)
+        for tensor in (data.get("aux_tensors") or {}).values():
+            if isinstance(tensor, torch.Tensor) and tensor.device.type != "cpu":
+                tensor.record_stream(current_stream)
 
     @torch.inference_mode()
     def receive_kv_cache_for_request(
@@ -1466,6 +1504,14 @@ class OmniKVTransferManager:
                                         cache_list[i] = tensor.to(target_device).contiguous()
                                     elif needs_clone:
                                         cache_list[i] = tensor.clone()
+                            aux_tensors = data.get("aux_tensors") or {}
+                            for name, tensor in list(aux_tensors.items()):
+                                if not isinstance(tensor, torch.Tensor):
+                                    continue
+                                if target_device is not None and tensor.device != target_device:
+                                    aux_tensors[name] = tensor.to(target_device).contiguous()
+                                elif needs_clone:
+                                    aux_tensors[name] = tensor.clone()
                     except Exception as exc:
                         logger.exception("Failed to detach/move KV cache tensors for %s", request_id)
                         raise KVPrefetchConsumeError(
@@ -1520,6 +1566,11 @@ class OmniKVTransferManager:
             req.kv_metadata = data["metadata"]
             if hasattr(req, "sampling_params") and req.sampling_params is not None:
                 req.sampling_params.kv_metadata = data["metadata"]
+
+        if "aux_tensors" in data:
+            req.kv_aux_tensors = data["aux_tensors"]
+            if hasattr(req, "sampling_params") and req.sampling_params is not None:
+                req.sampling_params.kv_aux_tensors = data["aux_tensors"]
 
     @staticmethod
     def _resolve_request_id(req: Any) -> str | None:

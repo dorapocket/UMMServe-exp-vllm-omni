@@ -215,6 +215,16 @@ _OMNI_MODELS = {
         "bagel",
         "OmniBagelForConditionalGeneration",
     ),
+    "OmniShowO2ForConditionalGeneration": (
+        "show_o2",
+        "show_o2",
+        "OmniShowO2ForConditionalGeneration",
+    ),
+    "OmniJanusFlowForConditionalGeneration": (
+        "janus_flow",
+        "janus_flow",
+        "OmniJanusFlowForConditionalGeneration",
+    ),
     "HunyuanImage3ForCausalMM": (
         "hunyuan_image3",
         "hunyuan_image3",

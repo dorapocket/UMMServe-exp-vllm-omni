@@ -164,14 +164,11 @@ class JanusFlowAttention(nn.Module):
         self.attn = Attention(
             num_heads=self.num_heads,
             head_size=self.head_dim,
-            causal=False,
+            causal=True,
             softmax_scale=self.scaling,
             num_kv_heads=self.num_kv_heads,
             prefix=f"{prefix}.attn",
         )
-        # We drive attention with an explicit additive 4-D mask, so force SDPA
-        # (flash/other backends cannot consume an arbitrary float mask).
-        self.attn.attention = self.attn.sdpa_fallback
 
     def forward(
         self,
@@ -199,8 +196,15 @@ class JanusFlowAttention(nn.Module):
 
         md = None
         if attn_mask is not None:
-            if attn_mask.is_floating_point() and attn_mask.dtype != q.dtype:
-                attn_mask = attn_mask.to(q.dtype)
+            # JanusFlow attention is plain causal.  Its 4-D additive masks
+            # contain no query-dependent structure beyond causality, so the
+            # final query row exactly recovers the per-request valid-key mask.
+            # Keeping that mask 2-D lets vLLM-Omni's native FlashAttention
+            # backend use its varlen kernel for padded request batches.
+            if attn_mask.ndim == 4:
+                attn_mask = attn_mask[:, 0, -1, :]
+            if attn_mask.is_floating_point():
+                attn_mask = attn_mask == 0
             md = AttentionMetadata(attn_mask=attn_mask)
         attn_output = self.attn(q, k, v, md)  # [B, S, H, D]
         attn_output = attn_output.reshape(B, S, -1)

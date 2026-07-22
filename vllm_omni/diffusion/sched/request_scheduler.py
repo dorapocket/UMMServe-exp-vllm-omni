@@ -22,6 +22,24 @@ class RequestScheduler(_BaseScheduler):
     def _build_sampling_params_key(self, request: OmniDiffusionRequest):
         return get_request_batch_sampling_params_key(request)
 
+    def _next_waiting_index(self) -> int | None:
+        """Coalesce the oldest request-compatible wave across mixed modalities.
+
+        Keep the oldest waiting request as the wave leader, but do not let an
+        incompatible request immediately behind it prevent later compatible
+        requests from filling the same GPU batch. Incompatible requests retain
+        their relative order for the next wave.
+        """
+        if not self._waiting:
+            return None
+        if not self._running:
+            return 0
+        for index, request_id in enumerate(self._waiting):
+            state = self._request_states.get(request_id)
+            if state is None or self._can_schedule_waiting(state):
+                return index
+        return None
+
     def add_request(self, request: OmniDiffusionRequest) -> str:
         return super().add_request(request)
 
