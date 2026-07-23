@@ -376,9 +376,29 @@ class SenseNovaU1Attention(nn.Module):
         k = k.view(*input_shape, self.num_kv_heads, self.head_dim)
         v = v.view(*input_shape, self.num_kv_heads, self.head_dim)
 
-        cos_t, sin_t = self.rotary_emb(hidden_states, indexes[0].unsqueeze(0))
-        cos_h, sin_h = self.rotary_emb_hw(hidden_states, indexes[1].unsqueeze(0))
-        cos_w, sin_w = self.rotary_emb_hw(hidden_states, indexes[2].unsqueeze(0))
+        if indexes.ndim == 2:
+            # Legacy single-request contract: [3, S].  RoPE broadcasts this
+            # row over the model batch (used by one prompt generating several
+            # images).
+            t_positions = indexes[0].unsqueeze(0)
+            h_positions = indexes[1].unsqueeze(0)
+            w_positions = indexes[2].unsqueeze(0)
+        elif indexes.ndim == 3 and indexes.shape[0] == hidden_states.shape[0] and indexes.shape[1] == 3:
+            # Request batching contract: every logical request owns its 3-D
+            # positions.  This is required for left-padded/ragged prompts and
+            # differently sized image-understanding prefixes.
+            t_positions = indexes[:, 0, :]
+            h_positions = indexes[:, 1, :]
+            w_positions = indexes[:, 2, :]
+        else:
+            raise ValueError(
+                "SenseNova indexes must have shape [3, S] or [B, 3, S], "
+                f"got {tuple(indexes.shape)} for hidden {tuple(hidden_states.shape)}"
+            )
+
+        cos_t, sin_t = self.rotary_emb(hidden_states, t_positions)
+        cos_h, sin_h = self.rotary_emb_hw(hidden_states, h_positions)
+        cos_w, sin_w = self.rotary_emb_hw(hidden_states, w_positions)
 
         value_states = v.transpose(1, 2)  # [B, H, S, D]
         try:

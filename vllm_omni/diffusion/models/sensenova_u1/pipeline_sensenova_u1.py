@@ -17,6 +17,7 @@ Key integration points:
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -529,6 +530,11 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
     """
 
     support_image_input = True
+    # Opt in to vLLM-Omni's standard request-batch scheduler.  The pipeline
+    # keeps the official single-request algorithms below and only fuses
+    # compatible logical requests; it never packs several prompts into one
+    # OmniDiffusionRequest.
+    supports_request_batch = True
 
     # CPU-offload protocol: language_model carries the denoising blocks; the
     # vision and FM modules are lightweight encoders pinned on GPU during the
@@ -946,7 +952,7 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
     # Main forward (T2I / IT2I / T2T / I2T)
     # -----------------------------------------------------------------------
 
-    def _parse_request(self, req: OmniDiffusionRequest):
+    def _parse_request(self, req: DiffusionRequestBatch):
         """Extract common parameters from the request."""
         first_prompt = req.prompts[0]
         prompt = first_prompt if isinstance(first_prompt, str) else (first_prompt.get("prompt") or "")
@@ -981,6 +987,10 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
             seed=int(req.sampling_params.seed) if req.sampling_params.seed is not None else 42,
             think_mode=bool(extra_args.get("think", False)),
             t_eps=float(extra_args.get("t_eps", 0.02)),
+            max_tokens=int(extra_args.get("max_tokens", 512)),
+            do_sample=bool(extra_args.get("do_sample", False)),
+            temperature=float(extra_args.get("temperature", 0.7)),
+            ignore_eos=bool(extra_args.get("ignore_eos", False)),
         )
 
     def _extract_input_images(self, first_prompt):
@@ -1020,6 +1030,215 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
             pixel_values_list.append(pv.to(self.device, dtype=torch.bfloat16))
             grid_hw_list.append(ghw.to(self.device))
         return torch.cat(pixel_values_list), torch.cat(grid_hw_list)
+
+    @staticmethod
+    def _batch_block_causal_mask(
+        indexes: torch.Tensor,
+        valid_tokens: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Padding-aware SenseNova block-causal mask for ``[B,3,S]`` indexes."""
+        batch, _, seq_len = indexes.shape
+        t_index = indexes[:, 0, :]
+        same_block = t_index[:, :, None] == t_index[:, None, :]
+        causal = torch.ones((seq_len, seq_len), device=indexes.device, dtype=torch.bool).tril()
+        allowed = (same_block | causal[None, :, :]) & valid_tokens[:, None, :]
+        mask = torch.zeros((batch, 1, seq_len, seq_len), device=indexes.device, dtype=dtype)
+        return mask.masked_fill(~allowed[:, None, :, :], torch.finfo(dtype).min)
+
+    @staticmethod
+    def _batch_decode_mask(valid_tokens: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Key-padding mask for a one-token cached decode step."""
+        allowed = valid_tokens[:, None, None, :]
+        mask = torch.zeros(allowed.shape, device=valid_tokens.device, dtype=dtype)
+        return mask.masked_fill(~allowed, torch.finfo(dtype).min)
+
+    @staticmethod
+    def _batch_suffix_mask(
+        prefix_valid: torch.Tensor,
+        suffix_len: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Bidirectional suffix mask over valid prefix keys plus all suffix keys."""
+        batch = prefix_valid.shape[0]
+        valid = torch.cat(
+            (
+                prefix_valid,
+                torch.ones((batch, suffix_len), device=prefix_valid.device, dtype=torch.bool),
+            ),
+            dim=1,
+        )
+        allowed = valid[:, None, None, :].expand(batch, 1, suffix_len, valid.shape[1])
+        mask = torch.zeros(allowed.shape, device=prefix_valid.device, dtype=dtype)
+        return mask.masked_fill(~allowed, torch.finfo(dtype).min)
+
+    @staticmethod
+    def _select_dynamic_cache_rows(cache, keep: torch.Tensor):
+        """Shrink a transformers DynamicCache after request-local EOS/max length."""
+        for layer in cache.layers:
+            if layer.keys is not None:
+                layer.keys = layer.keys.index_select(0, keep)
+            if layer.values is not None:
+                layer.values = layer.values.index_select(0, keep)
+        return cache
+
+    def _prepare_text_batch_item(self, p, input_images):
+        """Prepare one official text/VQA prefix without changing preprocessing."""
+        pixel_values = grid_hw = None
+        if input_images is not None:
+            pixel_values, grid_hw = self._prepare_input_images(input_images)
+            query = self._build_chat_query(p.prompt, has_images=True)
+            for i in range(grid_hw.shape[0]):
+                h, w = grid_hw[i]
+                num_patch = int(h * w * self.downsample_ratio**2)
+                tokens = IMG_START_TOKEN + IMG_CONTEXT_TOKEN * num_patch + IMG_END_TOKEN
+                query = query.replace("<image>", tokens, 1)
+            model_inputs = self.tokenizer(query, return_tensors="pt")
+            input_ids = model_inputs["input_ids"].to(self.device)
+            indexes = self._get_thw_indexes(input_ids[0], grid_hw)
+        else:
+            query = self._build_chat_query(p.prompt, has_images=False)
+            input_ids, indexes, _ = self._build_t2i_text_inputs(query)
+        grid_signature = () if grid_hw is None else tuple(tuple(map(int, row)) for row in grid_hw.tolist())
+        return SimpleNamespace(
+            p=p,
+            input_images=input_images,
+            input_ids=input_ids,
+            indexes=indexes,
+            pixel_values=pixel_values,
+            grid_hw=grid_hw,
+            grid_signature=grid_signature,
+        )
+
+    @torch.inference_mode()
+    def _forward_text_batch(self, items: list[Any]) -> list[DiffusionOutput]:
+        """Batch text/VQA prefixes and cached AR decode with per-request 3-D RoPE."""
+        if not items:
+            return []
+        batch = len(items)
+        dtype = self.od_config.dtype
+        max_len = max(item.input_ids.shape[1] for item in items)
+        pad_id = self.tokenizer.pad_token_id
+        if pad_id is None:
+            pad_id = self.tokenizer.eos_token_id or 0
+
+        input_ids = torch.full((batch, max_len), pad_id, device=self.device, dtype=torch.long)
+        indexes = torch.zeros((batch, 3, max_len), device=self.device, dtype=torch.long)
+        valid = torch.zeros((batch, max_len), device=self.device, dtype=torch.bool)
+        for row, item in enumerate(items):
+            length = item.input_ids.shape[1]
+            start = max_len - length
+            input_ids[row, start:] = item.input_ids[0]
+            indexes[row, :, start:] = item.indexes
+            valid[row, start:] = True
+
+        inputs_embeds = self.language_model(input_ids=input_ids, embed_only=True).inputs_embeds
+
+        image_items = [item for item in items if item.pixel_values is not None]
+        if image_items:
+            # forward() groups identical grid signatures, so concatenating the
+            # native flattened patches preserves each request's exact resize.
+            all_pixels = torch.cat([item.pixel_values for item in image_items], dim=0)
+            all_grids = torch.cat([item.grid_hw for item in image_items], dim=0)
+            all_features = self._extract_feature(all_pixels, grid_hw=all_grids)
+            feature_offset = 0
+            for row, item in enumerate(items):
+                if item.pixel_values is None:
+                    continue
+                seq_mask = (input_ids[row] == self.img_context_token_id)
+                count = int(seq_mask.sum().item())
+                features = all_features[feature_offset : feature_offset + count]
+                feature_offset += count
+                if features.shape[0] != count:
+                    raise ValueError(
+                        f"SenseNova VQA feature count mismatch: expected {count}, got {features.shape[0]}"
+                    )
+                inputs_embeds[row, seq_mask] = features.to(inputs_embeds.dtype)
+            if feature_offset != all_features.shape[0]:
+                raise ValueError(
+                    f"SenseNova VQA left {all_features.shape[0] - feature_offset} unassigned vision features"
+                )
+
+        outputs = self.language_model(
+            inputs_embeds=inputs_embeds,
+            indexes=indexes,
+            attention_mask={"full_attention": self._batch_block_causal_mask(indexes, valid, dtype)},
+            use_cache=True,
+        )
+        past_key_values = outputs.past_key_values
+        logits = outputs.logits[:, -1, :]
+        t_indexes = indexes[:, 0, -1]
+        generated: list[list[int]] = [[] for _ in items]
+        active_indices = list(range(batch))
+        generators = {
+            idx: torch.Generator(device=self.device).manual_seed(item.p.seed)
+            for idx, item in enumerate(items)
+        }
+
+        def sample(logit_rows: torch.Tensor, original_rows: list[int]) -> torch.Tensor:
+            tokens = torch.empty(len(original_rows), device=self.device, dtype=torch.long)
+            for local_row, original_row in enumerate(original_rows):
+                p = items[original_row].p
+                if p.do_sample and p.temperature > 0:
+                    probs = torch.softmax(logit_rows[local_row].float() / p.temperature, dim=-1)
+                    tokens[local_row] = torch.multinomial(
+                        probs,
+                        num_samples=1,
+                        generator=generators[original_row],
+                    ).squeeze(0)
+                else:
+                    tokens[local_row] = torch.argmax(logit_rows[local_row], dim=-1)
+            return tokens
+
+        next_tokens = sample(logits, active_indices)
+        max_tokens = max(item.p.max_tokens for item in items)
+        eos_token_id = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
+        for step in range(max_tokens):
+            keep_rows: list[int] = []
+            for active_row, original_row in enumerate(active_indices):
+                p = items[original_row].p
+                token = int(next_tokens[active_row].item())
+                if token != eos_token_id or p.ignore_eos:
+                    generated[original_row].append(token)
+                if token == eos_token_id and not p.ignore_eos:
+                    continue
+                if step + 1 < p.max_tokens:
+                    keep_rows.append(active_row)
+            if not keep_rows:
+                break
+
+            keep = torch.tensor(keep_rows, device=self.device, dtype=torch.long)
+            active_indices = [active_indices[row] for row in keep_rows]
+            valid = valid.index_select(0, keep)
+            t_indexes = t_indexes.index_select(0, keep)
+            next_tokens = next_tokens.index_select(0, keep)
+            past_key_values = self._select_dynamic_cache_rows(past_key_values, keep)
+
+            valid = torch.cat(
+                (valid, torch.ones((len(active_indices), 1), device=self.device, dtype=torch.bool)),
+                dim=1,
+            )
+            t_indexes = t_indexes + 1
+            decode_indexes = torch.zeros(
+                (len(active_indices), 3, 1), device=self.device, dtype=torch.long
+            )
+            decode_indexes[:, 0, 0] = t_indexes
+            outputs = self.language_model(
+                input_ids=next_tokens[:, None],
+                indexes=decode_indexes,
+                attention_mask={"full_attention": self._batch_decode_mask(valid, dtype)},
+                past_key_values=past_key_values,
+                use_cache=True,
+            )
+            past_key_values = outputs.past_key_values
+            next_tokens = sample(outputs.logits[:, -1, :], active_indices)
+
+        results = []
+        for token_ids in generated:
+            text_output = self.tokenizer.decode(token_ids, skip_special_tokens=True)
+            results.append(DiffusionOutput(output=text_output, custom_output={"text_output": text_output}))
+        logger.info("SenseNova batched cached text generation: batch=%d tokens=%d", batch, sum(map(len, generated)))
+        return results
 
     def _build_it2i_query(self, prompt, images, think_mode):
         """Build the tokenizer query string for img2img, expanding ``<image>``
@@ -1083,6 +1302,57 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
             noise_scale=noise_scale,
             image_prediction=image_prediction,
             timesteps=timesteps,
+        )
+
+    def _init_noise_and_schedule_batch(self, params: list[Any]):
+        """Preserve the single-request RNG contract in one fused denoise batch."""
+        batch_params = copy.copy(params[0])
+        batch_params.batch_size = len(params)
+        ns = self._init_noise_and_schedule(batch_params)
+        ns.image_prediction = torch.cat(
+            [
+                ns.noise_scale
+                * torch.randn(
+                    (1, 3, p.image_size[1], p.image_size[0]),
+                    device=self.device,
+                    dtype=self.od_config.dtype,
+                    generator=torch.Generator(self.device).manual_seed(p.seed),
+                )
+                for p in params
+            ],
+            dim=0,
+        )
+        return ns, batch_params
+
+    def _build_t2i_prefix_batch(self, queries: list[str]):
+        """Left-pad native text prefixes and return per-request 3-D indexes."""
+        rows = [self._build_t2i_text_inputs(query) for query in queries]
+        max_len = max(input_ids.shape[1] for input_ids, _, _ in rows)
+        pad_id = self.tokenizer.pad_token_id
+        if pad_id is None:
+            pad_id = self.tokenizer.eos_token_id or 0
+        batch = len(rows)
+        input_ids = torch.full((batch, max_len), pad_id, device=self.device, dtype=torch.long)
+        indexes = torch.zeros((batch, 3, max_len), device=self.device, dtype=torch.long)
+        valid = torch.zeros((batch, max_len), device=self.device, dtype=torch.bool)
+        lengths = torch.empty(batch, device=self.device, dtype=torch.long)
+        for row, (row_ids, row_indexes, _) in enumerate(rows):
+            length = row_ids.shape[1]
+            start = max_len - length
+            input_ids[row, start:] = row_ids[0]
+            indexes[row, :, start:] = row_indexes
+            valid[row, start:] = True
+            lengths[row] = length
+        mask = {"full_attention": self._batch_block_causal_mask(indexes, valid, self.od_config.dtype)}
+        return input_ids, indexes, valid, lengths, mask
+
+    def _build_t2i_image_indexes_batch(self, token_h, token_w, text_lengths: torch.Tensor):
+        return torch.stack(
+            [
+                self._build_t2i_image_indexes(token_h, token_w, int(length.item()), self.device)
+                for length in text_lengths
+            ],
+            dim=0,
         )
 
     def _get_cfg_kwargs(self, caches: dict, image_embeds, t, z, ns, p, branch: str, cache_dit_skip: bool = False):
@@ -1237,19 +1507,84 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
         prepare_flash_kv_cache(kv, current_len=token_hw, batch_size=batch_size)
 
     @torch.inference_mode()
-    def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
-        p = self._parse_request(req)
-        self.top_cfg.t_eps = p.t_eps
+    def forward(self, req: DiffusionRequestBatch) -> list[DiffusionOutput]:
+        """Run one or more independent requests through native fused batches."""
+        outputs: list[DiffusionOutput | None] = [None] * req.num_reqs
+        text_groups: dict[tuple[Any, ...], list[tuple[int, Any]]] = {}
+        image_groups: dict[tuple[Any, ...], list[tuple[int, Any]]] = {}
 
-        input_images = self._extract_input_images(p.first_prompt)
-        modalities = p.first_prompt.get("modalities", []) if isinstance(p.first_prompt, dict) else []
-        is_text_output = "text" in modalities
+        for idx, request in enumerate(req.requests):
+            single = DiffusionRequestBatch(requests=[request])
+            p = self._parse_request(single)
+            input_images = self._extract_input_images(p.first_prompt)
+            modalities = p.first_prompt.get("modalities", []) if isinstance(p.first_prompt, dict) else []
+            is_text_output = "text" in modalities
 
-        if is_text_output:
-            return self._forward_text(p, input_images)
-        if input_images is not None:
-            return self._forward_it2i(p, input_images)
-        return self._forward_t2i(p)
+            if is_text_output:
+                item = self._prepare_text_batch_item(p, input_images)
+                key = (
+                    item.grid_signature,
+                    p.max_tokens,
+                    p.do_sample,
+                    p.temperature,
+                    p.ignore_eos,
+                )
+                text_groups.setdefault(key, []).append((idx, item))
+                continue
+
+            if input_images is not None:
+                # Editing has three request-local CFG prefix families and is
+                # kept on the official path until a separate parity study.
+                outputs[idx] = self._forward_it2i(p, input_images)
+                continue
+
+            key = (
+                p.image_size,
+                p.num_steps,
+                p.cfg_scale,
+                p.img_cfg_scale,
+                p.cfg_norm,
+                p.timestep_shift,
+                p.cfg_interval,
+                p.batch_size,
+                p.think_mode,
+                p.t_eps,
+                # Keep the native FlashAttention denoise path.  Unequal text
+                # prefixes would require a 4-D key-padding mask for every
+                # 4K-token denoise step, which changes both memory use and the
+                # kernel being evaluated.  Exact-length bucketing is the
+                # conservative request-batching policy used by the enhanced
+                # baseline.
+                len(
+                    self.tokenizer(
+                        _build_t2i_query(
+                            p.prompt,
+                            system_message=SYSTEM_MESSAGE_FOR_GEN,
+                            append_text="<think>\n\n</think>\n\n" + IMG_START_TOKEN,
+                        )
+                    )["input_ids"]
+                ),
+            )
+            image_groups.setdefault(key, []).append((idx, p))
+
+        for jobs in text_groups.values():
+            group_outputs = self._forward_text_batch([item for _, item in jobs])
+            for (idx, _), output in zip(jobs, group_outputs, strict=True):
+                outputs[idx] = output
+
+        for jobs in image_groups.values():
+            params = [p for _, p in jobs]
+            if any(p.think_mode or p.batch_size != 1 for p in params):
+                # Thinking has request-local variable-length prefix generation;
+                # multiple-images-per-prompt has different output ownership.
+                group_outputs = [self._forward_t2i(p) for p in params]
+            else:
+                group_outputs = self._forward_t2i_batch(params)
+            for (idx, _), output in zip(jobs, group_outputs, strict=True):
+                outputs[idx] = output
+
+        assert all(output is not None for output in outputs)
+        return [output for output in outputs if output is not None]
 
     def _forward_t2i(self, p) -> DiffusionOutput:
         """Text-to-image generation path."""
@@ -1296,6 +1631,56 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
             "mask_uncond": {"full_attention": None},
         }
         return self._run_denoising_loop(ns, caches, p, think_text, is_it2i=False)
+
+    def _forward_t2i_batch(self, params: list[Any]) -> list[DiffusionOutput]:
+        """Fuse independent non-thinking T2I requests in the native pipeline."""
+        if not params:
+            return []
+        ns, p = self._init_noise_and_schedule_batch(params)
+        batch = len(params)
+
+        cond_queries = [
+            _build_t2i_query(
+                item.prompt,
+                system_message=SYSTEM_MESSAGE_FOR_GEN,
+                append_text="<think>\n\n</think>\n\n" + IMG_START_TOKEN,
+            )
+            for item in params
+        ]
+        uncond_queries = [_build_t2i_query("", append_text=IMG_START_TOKEN) for _ in params]
+        cond_ids, cond_indexes, cond_valid, cond_lengths, cond_mask = self._build_t2i_prefix_batch(cond_queries)
+        uncond_ids, uncond_indexes, uncond_valid, uncond_lengths, uncond_mask = self._build_t2i_prefix_batch(
+            uncond_queries
+        )
+
+        cond_out = self.language_model(
+            input_ids=cond_ids,
+            indexes=cond_indexes,
+            attention_mask=cond_mask,
+            use_cache=True,
+            compute_logits=False,
+        )
+        uncond_out = self.language_model(
+            input_ids=uncond_ids,
+            indexes=uncond_indexes,
+            attention_mask=uncond_mask,
+            use_cache=True,
+            compute_logits=False,
+        )
+        image_tokens = ns.token_h * ns.token_w
+        idx_cond = self._build_t2i_image_indexes_batch(ns.token_h, ns.token_w, cond_lengths)
+        idx_uncond = self._build_t2i_image_indexes_batch(ns.token_h, ns.token_w, uncond_lengths)
+        prepare_flash_kv_cache(cond_out.past_key_values, current_len=image_tokens, batch_size=batch)
+        prepare_flash_kv_cache(uncond_out.past_key_values, current_len=image_tokens, batch_size=batch)
+        caches = {
+            "cond": cond_out.past_key_values,
+            "idx_cond": idx_cond,
+            "mask_cond": {"full_attention": None},
+            "uncond": uncond_out.past_key_values,
+            "idx_uncond": idx_uncond,
+            "mask_uncond": {"full_attention": None},
+        }
+        return self._run_denoising_loop_batch(ns, caches, p, params, is_it2i=False)
 
     def _forward_it2i(self, p, input_images: list[Image.Image]) -> DiffusionOutput:
         """Image-to-image (editing) generation path with dual CFG."""
@@ -1413,8 +1798,8 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
 
         return self._run_denoising_loop(ns, caches, p, think_text, is_it2i=True)
 
-    def _run_denoising_loop(self, ns, caches, p, think_text="", is_it2i: bool = False) -> DiffusionOutput:
-        """Shared denoising loop for both T2I and IT2I."""
+    def _run_denoising_images(self, ns, caches, p, is_it2i: bool = False) -> list[Image.Image]:
+        """Shared denoising loop returning all images in the physical batch."""
         merge_size = self.merge_size
         image_prediction = ns.image_prediction
 
@@ -1455,12 +1840,31 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
             if key in caches and not isinstance(caches[key], dict):
                 clear_flash_kv_cache(caches[key])
 
-        images = _to_pil(image_prediction)
+        return _to_pil(image_prediction)
+
+    def _run_denoising_loop(self, ns, caches, p, think_text="", is_it2i: bool = False) -> DiffusionOutput:
+        """Official one-logical-request denoising result."""
+        images = self._run_denoising_images(ns, caches, p, is_it2i=is_it2i)
         img = images[0] if images else None
         custom = {}
         if think_text:
             custom["think_text"] = think_text
         return DiffusionOutput(output=img, custom_output=custom)
+
+    def _run_denoising_loop_batch(
+        self,
+        ns,
+        caches,
+        p,
+        params: list[Any],
+        is_it2i: bool = False,
+    ) -> list[DiffusionOutput]:
+        images = self._run_denoising_images(ns, caches, p, is_it2i=is_it2i)
+        if len(images) != len(params):
+            raise ValueError(
+                f"SenseNova request batch produced {len(images)} images for {len(params)} requests"
+            )
+        return [DiffusionOutput(output=image, custom_output={}) for image in images]
 
     # -----------------------------------------------------------------------
     # Weight loading
