@@ -11,6 +11,8 @@ model-related operations.
 from __future__ import annotations
 
 import copy
+import math
+import os
 import time
 from collections.abc import Iterable
 from contextlib import nullcontext
@@ -53,6 +55,117 @@ from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
 
 logger = init_logger(__name__)
+
+
+# Evaluation-only GPU service telemetry.  The upstream/default path is a
+# literal no-op: no CUDA event, synchronization, or distributed collective is
+# created unless the launcher opts in explicitly.
+_EVAL_CUDA_SERVICE_TIMING_ENV = "VLLM_OMNI_EVAL_CUDA_SERVICE_TIMING"
+_EVAL_CUDA_SERVICE_SCOPE_ENV = "VLLM_OMNI_EVAL_CUDA_SERVICE_SCOPE"
+_EVAL_CUDA_SERVICE_SOURCE = "torch_cuda_event_pipeline_forward"
+
+
+def _eval_cuda_service_timing_enabled() -> bool:
+    return os.environ.get(_EVAL_CUDA_SERVICE_TIMING_ENV, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _eval_cuda_service_scope() -> tuple[str, bool]:
+    """Return the declared coverage and whether it is total request service.
+
+    Missing or unknown scope is deliberately incomplete.  This fail-closed
+    default prevents a diffusion-stage timer from being published as total GPU
+    service when somebody enables the event switch outside the E1 launcher.
+    """
+
+    raw = os.environ.get(_EVAL_CUDA_SERVICE_SCOPE_ENV, "").strip().lower()
+    if raw == "total_request":
+        return raw, True
+    if raw == "diffusion_stage":
+        return raw, False
+    return "unknown", False
+
+
+def _gather_cuda_service_telemetry(
+    elapsed_ms: float,
+    *,
+    request_count: int,
+) -> dict[str, Any] | None:
+    """Gather one CUDA-event elapsed value per diffusion rank.
+
+    ``gpu_ms`` is the sum of rank elapsed times, i.e. aggregate device service
+    rather than wall-clock latency.  The caller invokes this only after the end
+    event has completed, and only when the evaluation switch is enabled.
+    """
+
+    if not math.isfinite(elapsed_ms) or elapsed_ms < 0:
+        return None
+
+    if torch.distributed.is_initialized():
+        rank = int(torch.distributed.get_rank())
+        rank_count = int(torch.distributed.get_world_size())
+        gathered: list[dict[str, Any] | None] = [None] * rank_count
+        torch.distributed.all_gather_object(
+            gathered,
+            {"rank": rank, "elapsed_ms": float(elapsed_ms)},
+        )
+    else:
+        rank_count = 1
+        gathered = [{"rank": 0, "elapsed_ms": float(elapsed_ms)}]
+
+    by_rank: list[dict[str, float | int]] = []
+    for item in gathered:
+        if not isinstance(item, dict):
+            return None
+        try:
+            item_rank = int(item["rank"])
+            item_elapsed_ms = float(item["elapsed_ms"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not math.isfinite(item_elapsed_ms) or item_elapsed_ms < 0:
+            return None
+        by_rank.append({"rank": item_rank, "elapsed_ms": item_elapsed_ms})
+
+    by_rank.sort(key=lambda item: int(item["rank"]))
+    if len(by_rank) != rank_count or [item["rank"] for item in by_rank] != list(range(rank_count)):
+        return None
+
+    scope, complete = _eval_cuda_service_scope()
+    return {
+        "eval_gpu_service_cuda_ms_by_rank": by_rank,
+        "eval_gpu_service_rank_count": rank_count,
+        "eval_gpu_service_gpu_ms": float(sum(float(item["elapsed_ms"]) for item in by_rank)),
+        "eval_gpu_service_source": _EVAL_CUDA_SERVICE_SOURCE,
+        "eval_gpu_service_scope": scope,
+        "eval_gpu_service_complete": complete,
+        "eval_gpu_service_request_count": int(request_count),
+    }
+
+
+def _forward_with_eval_cuda_service_timing(
+    forward_call,
+    *,
+    request_count: int,
+) -> tuple[object, dict[str, Any] | None]:
+    """Run one request-list forward bracketed by CUDA events."""
+
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    raw_outputs = forward_call()
+    end.record()
+    # Synchronize only the opt-in end event; the default path never gains a
+    # device-wide synchronization.
+    end.synchronize()
+    telemetry = _gather_cuda_service_telemetry(
+        float(start.elapsed_time(end)),
+        request_count=request_count,
+    )
+    return raw_outputs, telemetry
 
 
 def _normalize_pipeline_outputs(
@@ -467,13 +580,28 @@ class DiffusionModelRunner(OmniConnectorModelRunnerMixin):
 
             with set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=od_config):
                 with record_function(record_name):
-                    raw_outputs = self.pipeline.forward(batch)
+                    eval_gpu_service_telemetry = None
+                    if (
+                        _eval_cuda_service_timing_enabled()
+                        and getattr(self.device, "type", None) == "cuda"
+                        and torch.cuda.is_available()
+                    ):
+                        raw_outputs, eval_gpu_service_telemetry = _forward_with_eval_cuda_service_timing(
+                            lambda: self.pipeline.forward(batch),
+                            request_count=len(reqs),
+                        )
+                    else:
+                        raw_outputs = self.pipeline.forward(batch)
                     outputs = _normalize_pipeline_outputs(
                         raw_outputs,
                         expected_count=len(reqs),
                         allow_single_output=allow_single_output,
                         pipeline_name=type(self.pipeline).__name__,
                     )
+
+            if eval_gpu_service_telemetry is not None:
+                for output in outputs:
+                    output.custom_output.update(eval_gpu_service_telemetry)
 
             if is_primary and outputs:
                 batch_peak_memory_mb = self._sample_peak_memory_mb()

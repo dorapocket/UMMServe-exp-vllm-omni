@@ -34,9 +34,25 @@ def test_bagel_extra_registry_declares_request_and_response_params() -> None:
             "do_sample",
             "text_temperature",
             "timestep_shift",
+            "eval_understanding",
+            "ignore_eos",
         }
     )
-    assert get_extra_output_params("BagelPipeline") == frozenset({"text_output", "think_text"})
+    assert get_extra_output_params("BagelPipeline") == frozenset(
+        {
+            "text_output",
+            "think_text",
+            "eval_token_monotonic_ns",
+            "eval_image_ready_monotonic_ns",
+            "eval_gpu_service_cuda_ms_by_rank",
+            "eval_gpu_service_rank_count",
+            "eval_gpu_service_gpu_ms",
+            "eval_gpu_service_source",
+            "eval_gpu_service_scope",
+            "eval_gpu_service_complete",
+            "eval_gpu_service_request_count",
+        }
+    )
     assert should_init_extra_args_for_non_diffusion_stages("BagelPipeline") is True
 
 
@@ -52,9 +68,24 @@ def test_sensenova_extra_registry_declares_request_and_response_params() -> None
             "t_eps",
             "img_cfg_scale",
             "max_tokens",
+            "eval_think_only",
+            "ignore_eos",
         }
     )
-    assert get_extra_output_params("SenseNovaU1Pipeline") == frozenset({"think_text"})
+    assert get_extra_output_params("SenseNovaU1Pipeline") == frozenset(
+        {
+            "think_text",
+            "eval_token_monotonic_ns",
+            "eval_image_ready_monotonic_ns",
+            "eval_gpu_service_cuda_ms_by_rank",
+            "eval_gpu_service_rank_count",
+            "eval_gpu_service_gpu_ms",
+            "eval_gpu_service_source",
+            "eval_gpu_service_scope",
+            "eval_gpu_service_complete",
+            "eval_gpu_service_request_count",
+        }
+    )
     assert should_init_extra_args_for_non_diffusion_stages("SenseNovaU1Pipeline") is False
 
 

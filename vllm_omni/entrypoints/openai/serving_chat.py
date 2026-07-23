@@ -34,6 +34,20 @@ from vllm_omni.metrics.modality import (
     observe_audio_streaming_finalize,
 )
 from vllm_omni.model_extras import get_extra_body_params, get_extra_output_params
+from vllm_omni.model_extras.bagel import build_bagel_eval_engine_prompt
+
+_EVAL_ENGINE_OUTPUT_PARAMS = frozenset(
+    {
+        "eval_image_ready_monotonic_ns",
+        "eval_gpu_service_cuda_ms_by_rank",
+        "eval_gpu_service_rank_count",
+        "eval_gpu_service_gpu_ms",
+        "eval_gpu_service_source",
+        "eval_gpu_service_scope",
+        "eval_gpu_service_complete",
+        "eval_gpu_service_request_count",
+    }
+)
 
 try:
     import soundfile
@@ -123,6 +137,14 @@ from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.utils.audio import audio_chunk_pcm_bytes, audio_chunk_sample_rate
 
 logger = init_logger(__name__)
+
+
+def _is_single_stage_bagel_eval_serving(serving: Any) -> bool:
+    """Detect both diffusion-only and unified-server single-stage layouts."""
+    return bool(
+        getattr(serving, "_diffusion_mode", False)
+        or is_single_stage_diffusion(getattr(serving, "engine_client", None))
+    )
 
 
 async def _identity_async(value: Any) -> Any:
@@ -231,9 +253,22 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 logger.warning("Failed to read model extra output params: %s", e)
             self._diffusion_extra_output_params = params
 
-        if not self._diffusion_extra_output_params:
+        if not self._diffusion_extra_output_params and not any(
+            key in custom_output for key in _EVAL_ENGINE_OUTPUT_PARAMS
+        ):
             return None
-        out = {k: custom_output[k] for k in self._diffusion_extra_output_params if k in custom_output}
+        out = {
+            k: custom_output[k]
+            for k in (self._diffusion_extra_output_params or ())
+            if k in custom_output
+        }
+        # Multi-stage diffusion does not always expose a top-level
+        # ``model_class_name`` to the registry resolver.  Preserve only the
+        # explicitly enumerated measurement fields when a stage emitted them;
+        # they change response telemetry only and never participate in routing.
+        for key in _EVAL_ENGINE_OUTPUT_PARAMS:
+            if key in custom_output:
+                out[key] = custom_output[key]
         return out or None
 
     def _get_supported_speakers(self) -> set[str]:
@@ -506,6 +541,52 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 logger.warning("Failed to build image-generation prompt for omni multistage: %s", e)
                 _image_gen_height = None
                 _image_gen_width = None
+        elif (
+            request.modalities
+            and ("text" in request.modalities)
+            and self._truthy_extra_body_flag(request, "eval_understanding")
+        ):
+            # BAGEL E1 correctness contract.  The normal chat template is a
+            # generic Qwen assistant prompt, while the official BAGEL
+            # InterleaveInferencer uses a VLM reasoning system segment,
+            # ViT-only image, then the user question.  Rebuild only requests
+            # carrying the explicit eval flag and still feed them through the
+            # existing OmniBagel multimodal processor/AR engine.
+            try:
+                extracted_prompt, reference_images = self._extract_diffusion_prompt_and_images_from_messages(
+                    request.messages
+                )
+                if not extracted_prompt:
+                    return self.create_error_response("No understanding question found in messages")
+                if len(reference_images) != 1:
+                    return self.create_error_response(
+                        "BAGEL eval_understanding requires exactly one input image"
+                    )
+                img_bytes = base64.b64decode(reference_images[0])
+                img = Image.open(BytesIO(img_bytes)).convert("RGB")
+                tprompt = {
+                    "prompt": build_bagel_eval_engine_prompt(
+                        extracted_prompt,
+                        with_image=True,
+                        single_stage_diffusion=_is_single_stage_bagel_eval_serving(self),
+                    ),
+                    "modalities": ["text"],
+                    "multi_modal_data": {"image": img},
+                    "multi_modal_uuids": {"image": [f"{request_id}-image-0"]},
+                }
+                engine_prompts = [tprompt]
+                extra_body = (
+                    getattr(request, "extra_body", None)
+                    or getattr(request, "model_extra", None)
+                    or {}
+                )
+            except Exception as e:
+                logger.warning("Failed to build BAGEL understanding prompt: %s", e)
+                return self.create_error_response(
+                    f"Failed to build BAGEL understanding prompt: {e}"
+                )
+            _image_gen_height = None
+            _image_gen_width = None
         elif request.modalities and ("text" in request.modalities) and is_single_stage_diffusion(self.engine_client):
             # Single-stage diffusion text output (img2text / text2text).
             # Build a diffusion-style prompt with modalities=["text"] so the

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
+from vllm_omni.model_extras.bagel import BAGEL_VLM_THINK_SYSTEM_PROMPT
 
 from .autoencoder import AutoEncoder, AutoEncoderParams, DistributedAutoEncoder
 from .bagel_transformer import Bagel, NaiveCache, Qwen2MoTConfig, Qwen2MoTForCausalLM
@@ -147,7 +149,34 @@ class SiglipNaViTWrapper(nn.Module):
             mask[..., start:end, start:end] = 0.0
 
         outputs = self.vision_model.encoder(inputs_embeds=hidden_states, attention_mask=mask)
-        return outputs.last_hidden_state.squeeze(0)
+        # Match the official BAGEL SiglipNaViTModel forward contract.  The
+        # connector was trained on post-normalized vision features; omitting
+        # this layer leaves fluent AR decode but destroys image grounding.
+        last_hidden_state = self.vision_model.post_layernorm(outputs.last_hidden_state)
+        return last_hidden_state.squeeze(0)
+
+
+def _restore_siglip_patch_conv_weight(
+    tensor: torch.Tensor,
+    target_shape: tuple[int, ...],
+) -> torch.Tensor:
+    """Restore BAGEL's flattened ``(P, P, C)`` patch-weight column order."""
+    if len(target_shape) != 4 or tensor.ndim != 2:
+        raise ValueError("SigLIP patch conversion requires 2D source and 4D target")
+    out_channels, in_channels, patch_h, patch_w = target_shape
+    expected = out_channels * in_channels * patch_h * patch_w
+    if tensor.numel() != expected:
+        raise ValueError(
+            f"SigLIP patch weight has {tensor.numel()} values, expected {expected}"
+        )
+    # Official BAGEL converts Conv2d -> Linear with
+    # weight.permute(0, 2, 3, 1).reshape(O, P*P*C).  Invert that exact layout;
+    # a direct view(O, C, P, P) silently scrambles image channels/spatial axes.
+    return (
+        tensor.reshape(out_channels, patch_h, patch_w, in_channels)
+        .permute(0, 3, 1, 2)
+        .contiguous()
+    )
 
 
 class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProfilerMixin):
@@ -340,6 +369,29 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
             dtype=self.od_config.dtype,
         )
 
+    def _append_text_context(self, context: dict, text: str) -> None:
+        """Append one official BAGEL text segment to an existing KV context."""
+        generation_input, new_lens, new_rope = self.bagel.prepare_prompts(
+            curr_kvlens=context["kv_lens"],
+            curr_rope=context["ropes"],
+            prompts=[text],
+            tokenizer=self.tokenizer,
+            new_token_ids=self.new_token_ids,
+        )
+        for key, value in generation_input.items():
+            if torch.is_tensor(value):
+                generation_input[key] = value.to(self.device)
+        with torch.autocast(
+            device_type=self.device.type,
+            enabled=self.device.type != "cpu",
+            dtype=self.od_config.dtype,
+        ):
+            context["past_key_values"] = self.bagel.forward_cache_update_text(
+                context["past_key_values"], **generation_input
+            )
+        context["kv_lens"] = new_lens
+        context["ropes"] = new_rope
+
     @torch.inference_mode()
     def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
         if len(req.prompts) > 1:
@@ -367,6 +419,13 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
         image_shape = (height, width)
 
         extra_args = getattr(req.sampling_params, "extra_args", {}) or {}
+        modalities = first_prompt.get("modalities", []) if isinstance(first_prompt, dict) else []
+        is_text_output = "text" in modalities
+        # Measurement/correctness compatibility only: use BAGEL's official
+        # image-understanding semantics instead of the image-generation
+        # planning prompt.  This flag changes prompt/media preprocessing, not
+        # scheduler, batching, queueing, or device placement.
+        eval_understanding = bool(extra_args.get("eval_understanding")) and is_text_output
         cfg_text_scale = extra_args.get("cfg_text_scale", 4.0)
         cfg_img_scale = extra_args.get("cfg_img_scale", 1.5)
 
@@ -391,6 +450,11 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
         }
         cfg_text_context = deepcopy(gen_context)
         cfg_img_context = deepcopy(gen_context)
+
+        if eval_understanding:
+            # Official InterleaveInferencer order is:
+            # VLM system -> ViT-only image -> user question -> AR start.
+            self._append_text_context(gen_context, BAGEL_VLM_THINK_SYSTEM_PROMPT)
 
         injected_kv = req.sampling_params.past_key_values
         if injected_kv is not None:
@@ -524,27 +588,30 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
                         arr = torch.from_numpy(np.array(img)).float() / 127.5 - 1.0
                         return arr.permute(2, 0, 1)
 
-                    # Update gen_context with image (VAE + ViT)
-                    gen_input_vae, newlens_vae, new_rope_vae = self.bagel.prepare_vae_images(
-                        curr_kvlens=gen_context["kv_lens"],
-                        curr_rope=gen_context["ropes"],
-                        images=image_input,
-                        transforms=vae_transforms,
-                        new_token_ids=self.new_token_ids,
-                    )
-                    for k, v in gen_input_vae.items():
-                        if torch.is_tensor(v):
-                            gen_input_vae[k] = v.to(self.device)
-                    with torch.autocast(
-                        device_type=self.device.type,
-                        enabled=self.device.type != "cpu",
-                        dtype=self.od_config.dtype,
-                    ):
-                        gen_context["past_key_values"] = self.bagel.forward_cache_update_vae(
-                            self.vae, gen_context["past_key_values"], **gen_input_vae
+                    # Image understanding is ViT-only in the official BAGEL
+                    # inferencer.  Image generation/editing retains the native
+                    # VAE+ViT path unchanged.
+                    if not eval_understanding:
+                        gen_input_vae, newlens_vae, new_rope_vae = self.bagel.prepare_vae_images(
+                            curr_kvlens=gen_context["kv_lens"],
+                            curr_rope=gen_context["ropes"],
+                            images=image_input,
+                            transforms=vae_transforms,
+                            new_token_ids=self.new_token_ids,
                         )
-                    gen_context["kv_lens"] = newlens_vae
-                    gen_context["ropes"] = new_rope_vae
+                        for k, v in gen_input_vae.items():
+                            if torch.is_tensor(v):
+                                gen_input_vae[k] = v.to(self.device)
+                        with torch.autocast(
+                            device_type=self.device.type,
+                            enabled=self.device.type != "cpu",
+                            dtype=self.od_config.dtype,
+                        ):
+                            gen_context["past_key_values"] = self.bagel.forward_cache_update_vae(
+                                self.vae, gen_context["past_key_values"], **gen_input_vae
+                            )
+                        gen_context["kv_lens"] = newlens_vae
+                        gen_context["ropes"] = new_rope_vae
 
                     gen_input_img, newlens_img, new_rope_img = self.bagel.prepare_vit_images(
                         curr_kvlens=gen_context["kv_lens"],
@@ -656,8 +723,6 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
             cfg_img_context["ropes"] = cfg_img_new_rope
 
         # ---- Detect output modality and think mode ----
-        modalities = first_prompt.get("modalities", []) if isinstance(first_prompt, dict) else []
-        is_text_output = "text" in modalities
         think_enabled = extra_args.get("think", False)
         think_text = None
 
@@ -742,7 +807,12 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
 
             return DiffusionOutput(
                 output=text_output,
-                custom_output={"text_output": text_output},
+                custom_output={
+                    "text_output": text_output,
+                    "eval_token_monotonic_ns": list(
+                        getattr(self.bagel, "_eval_last_token_monotonic_ns", [])
+                    ),
+                },
                 stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
             )
 
@@ -832,6 +902,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
             )
 
         img = self._decode_image_from_latent(self.bagel, self.vae, latents[0], image_shape)
+        image_ready_monotonic_ns = time.perf_counter_ns()
 
         # Build trajectory output when requested
         trajectory_latents_stacked: torch.Tensor | None = None
@@ -852,6 +923,10 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
         custom = {}
         if think_text is not None:
             custom["think_text"] = think_text
+            custom["eval_token_monotonic_ns"] = list(
+                getattr(self.bagel, "_eval_last_token_monotonic_ns", [])
+            )
+        custom["eval_image_ready_monotonic_ns"] = image_ready_monotonic_ns
         # Mirror the PIL image into ``custom_output`` so callers reading via
         # the orchestrator IPC boundary (which strips the bare ``output``
         # field) can still recover the result.  ``video_frames`` already
@@ -992,8 +1067,9 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
                                 if shapes.get(cand) is not None:
                                     target_shape = shapes[cand]
                                     if tensor.numel() == torch.prod(torch.tensor(target_shape)):
-                                        # Reshape tensor to match target
-                                        tensor = tensor.view(target_shape)
+                                        tensor = _restore_siglip_patch_conv_weight(
+                                            tensor, target_shape
+                                        )
                                         picked = cand
                                         break
 
