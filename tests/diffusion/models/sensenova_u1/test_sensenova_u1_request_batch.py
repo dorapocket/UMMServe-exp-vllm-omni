@@ -57,3 +57,57 @@ def test_text_batch_group_key_keeps_variable_token_caps_separate():
     key_a = (a.grid_signature, a.p.max_tokens, a.p.do_sample, a.p.temperature, a.p.ignore_eos)
     key_b = (b.grid_signature, b.p.max_tokens, b.p.do_sample, b.p.temperature, b.p.ignore_eos)
     assert key_a != key_b
+
+
+def test_batched_t2i_noise_matches_per_request_single_seed(monkeypatch):
+    """Batching must not replace independent request RNG streams.
+
+    This compares the fused initializer against the official single-request
+    initializer for two different seeds.  The denoising kernel may exhibit
+    normal batch-shape reduction differences later, but both paths must start
+    from exactly the same request-local noise.
+    """
+    pipe = _pipeline_without_init()
+    pipe.device = torch.device("cpu")
+    pipe.od_config = SimpleNamespace(dtype=torch.float32)
+
+    def official_single(p):
+        generator = torch.Generator("cpu").manual_seed(p.seed)
+        return SimpleNamespace(
+            noise_scale=0.75,
+            image_prediction=0.75
+            * torch.randn(
+                (p.batch_size, 3, p.image_size[1], p.image_size[0]),
+                generator=generator,
+            ),
+        )
+
+    monkeypatch.setattr(pipe, "_init_noise_and_schedule", official_single)
+    params = [
+        SimpleNamespace(seed=7, batch_size=1, image_size=(4, 6)),
+        SimpleNamespace(seed=19, batch_size=1, image_size=(4, 6)),
+    ]
+    expected = [official_single(p).image_prediction for p in params]
+    batched, batch_params = pipe._init_noise_and_schedule_batch(params)
+
+    assert batch_params.batch_size == 2
+    assert torch.equal(batched.image_prediction[0:1], expected[0])
+    assert torch.equal(batched.image_prediction[1:2], expected[1])
+    assert not torch.equal(batched.image_prediction[0], batched.image_prediction[1])
+
+
+def test_batched_denoise_outputs_preserve_request_order(monkeypatch):
+    """Each fused image row must be returned to the originating request."""
+    pipe = _pipeline_without_init()
+    expected = [object(), object(), object()]
+    monkeypatch.setattr(
+        pipe,
+        "_run_denoising_images",
+        lambda ns, caches, p, is_it2i=False: expected,
+    )
+    params = [SimpleNamespace(seed=3), SimpleNamespace(seed=5), SimpleNamespace(seed=7)]
+    outputs = pipe._run_denoising_loop_batch(
+        SimpleNamespace(), {}, SimpleNamespace(), params
+    )
+
+    assert [output.output for output in outputs] == expected
