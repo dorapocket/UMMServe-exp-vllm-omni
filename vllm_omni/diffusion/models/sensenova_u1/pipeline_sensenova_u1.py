@@ -32,6 +32,7 @@ import torch.nn as nn
 import torchvision.transforms as T
 from PIL import Image
 from transformers import AutoTokenizer
+from transformers.cache_utils import DynamicCache
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
@@ -1044,6 +1045,13 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
             temperature=float(extra_args.get("temperature", 0.7)),
             ignore_eos=bool(extra_args.get("ignore_eos", False)),
             think_only=bool(extra_args.get("eval_think_only", False)),
+            # Multi-stage vLLM-Omni injects these fields after receiving the
+            # paged AR cache through its native stage connector.  They remain
+            # None on the official colocated/single-stage path.
+            past_key_values=getattr(req.sampling_params, "past_key_values", None),
+            cfg_text_past_key_values=getattr(
+                req.sampling_params, "cfg_text_past_key_values", None
+            ),
         )
 
     def _extract_input_images(self, first_prompt):
@@ -1420,6 +1428,53 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
         mask = {"full_attention": self._batch_block_causal_mask(indexes, valid, self.od_config.dtype)}
         return input_ids, indexes, valid, lengths, mask
 
+    @staticmethod
+    def _transferred_prefix_len(p) -> int | None:
+        cache = getattr(p, "past_key_values", None)
+        if cache is None or not getattr(cache, "key_cache", None):
+            return None
+        return int(cache.key_cache[0].shape[0])
+
+    @staticmethod
+    def _stack_transferred_prefixes(
+        params: list[Any], attr: str
+    ) -> tuple[DynamicCache, torch.Tensor] | None:
+        """Convert Omni connector ``[S,Hkv,D]`` caches to DynamicCache.
+
+        Request batching only fuses identical prefix lengths, preserving the
+        native FlashAttention denoise path without a dense padding mask.
+        """
+        caches = [getattr(p, attr, None) for p in params]
+        if not any(cache is not None for cache in caches):
+            return None
+        if not all(cache is not None for cache in caches):
+            raise ValueError(f"partial SenseNova transferred cache set: {attr}")
+        lengths = torch.tensor(
+            [int(cache.key_cache[0].shape[0]) for cache in caches],
+            device=caches[0].key_cache[0].device,
+            dtype=torch.long,
+        )
+        if not torch.all(lengths == lengths[0]):
+            raise ValueError(
+                f"SenseNova transferred {attr} requires equal prefix lengths, "
+                f"got {lengths.tolist()}"
+            )
+
+        result = DynamicCache()
+        num_layers = len(caches[0].key_cache)
+        for layer_idx in range(num_layers):
+            keys = [cache.key_cache[layer_idx] for cache in caches]
+            values = [cache.value_cache[layer_idx] for cache in caches]
+            if any(item is None for item in keys + values):
+                raise ValueError(
+                    f"SenseNova transferred {attr} missing layer {layer_idx}"
+                )
+            # Connector: [S,Hkv,D]; local transformer: [B,Hkv,S,D].
+            key = torch.stack(keys, dim=0).transpose(1, 2).contiguous()
+            value = torch.stack(values, dim=0).transpose(1, 2).contiguous()
+            result.update(key, value, layer_idx)
+        return result, lengths
+
     def _build_t2i_image_indexes_batch(self, token_h, token_w, text_lengths: torch.Tensor):
         return torch.stack(
             [
@@ -1629,7 +1684,8 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
                 # kernel being evaluated.  Exact-length bucketing is the
                 # conservative request-batching policy used by the enhanced
                 # baseline.
-                len(
+                self._transferred_prefix_len(p)
+                or len(
                     self.tokenizer(
                         _build_t2i_query(
                             p.prompt,
@@ -1732,30 +1788,52 @@ class SenseNovaU1Pipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipeli
             uncond_queries
         )
 
-        cond_out = self.language_model(
-            input_ids=cond_ids,
-            indexes=cond_indexes,
-            attention_mask=cond_mask,
-            use_cache=True,
-            compute_logits=False,
+        transferred_cond = self._stack_transferred_prefixes(
+            params, "past_key_values"
         )
-        uncond_out = self.language_model(
-            input_ids=uncond_ids,
-            indexes=uncond_indexes,
-            attention_mask=uncond_mask,
-            use_cache=True,
-            compute_logits=False,
+        transferred_uncond = self._stack_transferred_prefixes(
+            params, "cfg_text_past_key_values"
         )
+        if (transferred_cond is None) != (transferred_uncond is None):
+            raise ValueError(
+                "SenseNova split requires both conditional and CFG prefix caches"
+            )
+        if transferred_cond is None:
+            cond_out = self.language_model(
+                input_ids=cond_ids,
+                indexes=cond_indexes,
+                attention_mask=cond_mask,
+                use_cache=True,
+                compute_logits=False,
+            )
+            uncond_out = self.language_model(
+                input_ids=uncond_ids,
+                indexes=uncond_indexes,
+                attention_mask=uncond_mask,
+                use_cache=True,
+                compute_logits=False,
+            )
+            cond_cache = cond_out.past_key_values
+            uncond_cache = uncond_out.past_key_values
+        else:
+            cond_cache, cond_lengths = transferred_cond
+            uncond_cache, uncond_lengths = transferred_uncond
+            logger.info(
+                "SenseNova split consumed transferred prefixes: batch=%d cond=%d uncond=%d",
+                batch,
+                int(cond_lengths[0]),
+                int(uncond_lengths[0]),
+            )
         image_tokens = ns.token_h * ns.token_w
         idx_cond = self._build_t2i_image_indexes_batch(ns.token_h, ns.token_w, cond_lengths)
         idx_uncond = self._build_t2i_image_indexes_batch(ns.token_h, ns.token_w, uncond_lengths)
-        prepare_flash_kv_cache(cond_out.past_key_values, current_len=image_tokens, batch_size=batch)
-        prepare_flash_kv_cache(uncond_out.past_key_values, current_len=image_tokens, batch_size=batch)
+        prepare_flash_kv_cache(cond_cache, current_len=image_tokens, batch_size=batch)
+        prepare_flash_kv_cache(uncond_cache, current_len=image_tokens, batch_size=batch)
         caches = {
-            "cond": cond_out.past_key_values,
+            "cond": cond_cache,
             "idx_cond": idx_cond,
             "mask_cond": {"full_attention": None},
-            "uncond": uncond_out.past_key_values,
+            "uncond": uncond_cache,
             "idx_uncond": idx_uncond,
             "mask_uncond": {"full_attention": None},
         }

@@ -225,6 +225,11 @@ _OMNI_MODELS = {
         "janus_flow",
         "OmniJanusFlowForConditionalGeneration",
     ),
+    "OmniSenseNovaU1ForConditionalGeneration": (
+        "sensenova_u1",
+        "sensenova_u1",
+        "OmniSenseNovaU1ForConditionalGeneration",
+    ),
     "HunyuanImage3ForCausalMM": (
         "hunyuan_image3",
         "hunyuan_image3",

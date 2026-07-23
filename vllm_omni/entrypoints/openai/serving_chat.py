@@ -520,6 +520,25 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 # rewrites (e.g. query-token expansion, placeholder injection).
                 mm_processor_kwargs["modalities"] = ["img2img"] if is_img2img else ["image"]
                 tprompt["mm_processor_kwargs"] = mm_processor_kwargs
+                if (
+                    not is_img2img
+                    and not is_single_stage_diffusion(self.engine_client)
+                    and getattr(self.model_config.hf_config, "model_type", None)
+                    == "neo_chat"
+                ):
+                    from vllm_mot_plugin.models.sensenova_u1.image_gen.constants import (
+                        IMG_START_TOKEN,
+                        SYSTEM_MESSAGE_FOR_GEN,
+                    )
+                    from vllm_mot_plugin.models.sensenova_u1.image_gen.prompt import (
+                        build_t2i_query,
+                    )
+
+                    tprompt["prompt"] = build_t2i_query(
+                        extracted_prompt,
+                        system_message=SYSTEM_MESSAGE_FOR_GEN,
+                        append_text="<think>\n\n</think>\n\n" + IMG_START_TOKEN,
+                    )
                 if engine_prompt_image is not None:
                     tprompt["multi_modal_data"] = engine_prompt_image
                     # Provide multi_modal_uuids so that newer vLLM versions
@@ -541,6 +560,47 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 logger.warning("Failed to build image-generation prompt for omni multistage: %s", e)
                 _image_gen_height = None
                 _image_gen_width = None
+        elif (
+            request.modalities
+            and ("text" in request.modalities)
+            and self._truthy_extra_body_flag(request, "eval_think_only")
+            and not is_single_stage_diffusion(self.engine_client)
+        ):
+            # SenseNova staged compatibility path.  The official single-stage
+            # pipeline builds this prefix internally; the paged AR stage needs
+            # the identical scaffold before native multimodal preprocessing.
+            try:
+                from vllm_mot_plugin.models.sensenova_u1.image_gen.prompt import (
+                    build_understanding_query,
+                )
+
+                extracted_prompt, reference_images = self._extract_diffusion_prompt_and_images_from_messages(
+                    request.messages
+                )
+                if not extracted_prompt:
+                    return self.create_error_response("No SenseNova understanding question found")
+                if len(reference_images) != 1:
+                    return self.create_error_response(
+                        "SenseNova eval_think_only requires exactly one input image"
+                    )
+                img_bytes = base64.b64decode(reference_images[0])
+                img = Image.open(BytesIO(img_bytes)).convert("RGB")
+                tprompt = {
+                    "prompt": build_understanding_query(
+                        extracted_prompt, has_image=True
+                    ),
+                    "modalities": ["text"],
+                    "multi_modal_data": {"image": img},
+                    "multi_modal_uuids": {"image": [f"{request_id}-image-0"]},
+                }
+                engine_prompts = [tprompt]
+            except Exception as e:
+                logger.warning("Failed to build SenseNova understanding prompt: %s", e)
+                return self.create_error_response(
+                    f"Failed to build SenseNova understanding prompt: {e}"
+                )
+            _image_gen_height = None
+            _image_gen_width = None
         elif (
             request.modalities
             and ("text" in request.modalities)
@@ -739,7 +799,33 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
 
         deferred_multi_modal_data: dict[str, Any] | None = None
-        if self._needs_multistage_multimodal_split():
+        if (
+            self._truthy_extra_body_flag(request, "eval_think_only")
+            and len(getattr(self.engine_client, "stage_configs", []) or []) > 1
+        ):
+            # The exact SenseNova VQA scaffold is rebuilt later from the
+            # original request.  Hide image parts from the generic renderer so
+            # it does not try to replace a model-specific placeholder before
+            # that scaffold exists.
+            stripped_messages = []
+            for message in messages:
+                content = message.get("content") if isinstance(message, dict) else None
+                if not isinstance(content, list):
+                    stripped_messages.append(message)
+                    continue
+                stripped = [
+                    part
+                    for part in content
+                    if not (
+                        isinstance(part, dict)
+                        and part.get("type") in {"image_url", "image_pil", "image"}
+                    )
+                ]
+                patched = dict(message)
+                patched["content"] = stripped
+                stripped_messages.append(patched)
+            messages = stripped_messages
+        elif self._needs_multistage_multimodal_split():
             messages, deferred_multi_modal_data = await self._prepare_multistage_multimodal_inputs(
                 messages,
                 request,

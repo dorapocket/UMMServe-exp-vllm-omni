@@ -31,6 +31,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "WhisperEncoderConfig": "vllm_omni.transformers_utils.configs.ming_flash_omni",
     "CustomShowO2Config": "vllm_omni.transformers_utils.configs.show_o2",
     "JanusFlowConfig": "vllm_omni.transformers_utils.configs.janus_flow",
+    "SenseNovaU1Config": "vllm_omni.transformers_utils.configs.sensenova_u1",
 }
 
 __all__ = [
@@ -55,6 +56,7 @@ __all__ = [
     "WhisperEncoderConfig",
     "CustomShowO2Config",
     "JanusFlowConfig",
+    "SenseNovaU1Config",
 ]
 
 
@@ -82,5 +84,6 @@ from vllm_omni.transformers_utils.configs import janus_flow as _janus_flow  # no
 from vllm_omni.transformers_utils.configs import ming_flash_omni as _ming_flash_omni  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import omnivoice as _omnivoice  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import show_o2 as _show_o2  # noqa: F401, E402
+from vllm_omni.transformers_utils.configs import sensenova_u1 as _sensenova_u1  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import voxcpm2 as _voxcpm2  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import voxtral_tts as _voxtral_tts  # noqa: F401, E402
